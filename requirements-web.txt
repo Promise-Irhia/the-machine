@@ -1,0 +1,7 @@
+openai
+pypdf
+python-docx
+openpyxl
+reportlab
+pillow
+psycopg[binary]

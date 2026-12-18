@@ -1,0 +1,388 @@
+"""The phone app's server: a small, dependency-free web server around the same brain the PC app uses.
+
+Open the address on your phone (Chrome on Android), log in with your password, and talk or type. It serves:
+    /                    the chat page (a Progressive Web App: "Add to Home screen" makes it an app)
+    /api/login, /api/chat, /api/poll, /api/state, /api/files, /api/upload
+Everything except the page itself needs a login. The password is set with MACHINE_WEB_PASSWORD; without
+it the server refuses to start, so nobody can spend your credit.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import re
+import secrets
+import threading
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlparse, parse_qs
+
+from .personas import PERSONAS
+
+STATIC = Path(__file__).resolve().parent / "web_static"
+SESSION_SECONDS = 30 * 24 * 3600
+MAX_CHAT_BYTES = 20_000
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+LOGIN_FAILS, LOGIN_WINDOW = 5, 15 * 60
+CHAT_PER_MINUTE = 20
+UPLOAD_TYPES = {".pdf", ".docx", ".xlsx", ".csv", ".txt", ".md", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
+INLINE_TYPES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+# commands that make sense on a phone; everything else (microphone, local files, the PC) is blocked here
+WEB_COMMANDS = {"help", "personas", "persona", "set", "memory", "forget", "reflect", "clear", "provider", "models",
+                "reasoning", "search", "cost", "bets", "reminders", "name", "names", "briefing"}
+STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/sw.js": ("sw.js", "text/javascript; charset=utf-8"),
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+    "/icon-192.png": ("icon-192.png", "image/png"),
+    "/icon-512.png": ("icon-512.png", "image/png"),
+}
+
+
+class Auth:
+    """Password login with signed, expiring session cookies and a lockout after repeated failures."""
+
+    def __init__(self, password: str, clock=time.time):
+        if len(password or "") < 8:
+            raise ValueError("MACHINE_WEB_PASSWORD must be set and at least 8 characters long")
+        self.password, self.clock = password, clock
+        self._key = hashlib.sha256(b"machine-web-session|" + password.encode()).digest()
+        self._fails: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def locked(self, ip: str) -> bool:
+        now = self.clock()
+        with self._lock:
+            recent = [t for t in self._fails.get(ip, []) if now - t < LOGIN_WINDOW]
+            self._fails[ip] = recent
+            return len(recent) >= LOGIN_FAILS
+
+    def check(self, ip: str, attempt: str) -> bool:
+        if self.locked(ip):
+            return False
+        ok = hmac.compare_digest(hashlib.sha256(attempt.encode()).digest(),
+                                 hashlib.sha256(self.password.encode()).digest())
+        if not ok:
+            with self._lock:
+                self._fails.setdefault(ip, []).append(self.clock())
+        else:
+            with self._lock:
+                self._fails.pop(ip, None)
+        return ok
+
+    def token(self) -> str:
+        payload = f"{int(self.clock()) + SESSION_SECONDS}.{secrets.token_hex(8)}"
+        sig = hmac.new(self._key, payload.encode(), hashlib.sha256).hexdigest()
+        return f"{payload}.{sig}"
+
+    def valid(self, token: str | None) -> bool:
+        if not token or token.count(".") != 2:
+            return False
+        expires, nonce, sig = token.split(".")
+        good = hmac.new(self._key, f"{expires}.{nonce}".encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, good):
+            return False
+        return expires.isdigit() and int(expires) > self.clock()
+
+
+def safe_filename(name: str) -> str:
+    base = os.path.basename(unquote(name or "").replace("\\", "/"))
+    stem, ext = os.path.splitext(base)
+    stem = re.sub(r"[^A-Za-z0-9._ -]+", "-", stem).strip(" .-")[:80] or "file"
+    return stem + ext.lower()
+
+
+class WebApp:
+    """One shared brain behind a lock: this is a personal assistant for one person."""
+
+    def __init__(self, app, password: str, syncer=None, clock=time.time, secure_cookie: bool = True):
+        self.app, self.syncer, self.clock = app, syncer, clock
+        self.auth = Auth(password, clock)
+        self.secure_cookie = secure_cookie
+        self.lock = threading.Lock()
+        self._chats: deque = deque()
+        # things that act on the server itself are switched off: the phone must never open or read the server
+        app.tools.confirm = lambda prompt: False
+        app.tools.screen_grabber = self._no_screen
+        self.workspace = app.tools.workspace
+
+    @staticmethod
+    def _no_screen():
+        raise RuntimeError("Looking at a screen is not possible from the phone app.")
+
+    # ---- state -----------------------------------------------------------------------
+    def state(self) -> dict:
+        brain = self.app.brain
+        return {
+            "persona": brain.persona if brain else "jarvis",
+            "title": PERSONAS[brain.persona]["title"] if brain else "",
+            "greeting": brain.greeting(brain.persona) if brain else "No AI is connected. Check the server's keys.",
+            "personas": [{"key": k, "title": v["title"], "name": (brain.names.get(k) if brain else None),
+                          "gender": v["voice"]["gender"].lower()} for k, v in PERSONAS.items()],
+            "provider": brain.provider if brain else None,
+            "model": brain.model if brain else None,
+            "connected": brain is not None,
+        }
+
+    def rate_ok(self) -> bool:
+        now = self.clock()
+        while self._chats and now - self._chats[0] > 60:
+            self._chats.popleft()
+        if len(self._chats) >= CHAT_PER_MINUTE:
+            return False
+        self._chats.append(now)
+        return True
+
+    def list_files(self) -> list[dict]:
+        out = []
+        for p in sorted(self.workspace.iterdir(), key=lambda q: q.stat().st_mtime, reverse=True):
+            if p.is_file() and not p.name.startswith("."):
+                out.append({"name": p.name, "bytes": p.stat().st_size})
+        return out[:200]
+
+    def chat(self, text: str) -> dict:
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("empty message")
+        before = {f["name"] for f in self.list_files()}
+        lines: list[str] = []
+        with self.lock:
+            app = self.app
+            app.out = app.tools.notify = lines.append
+            app.last_reply = ""
+            try:
+                if text.startswith("/"):
+                    cmd = text[1:].partition(" ")[0].lower()
+                    if cmd in WEB_COMMANDS:
+                        app.command(text)
+                    else:
+                        lines.append(f"/{cmd} is not available in the phone app. Try /help for the rest.")
+                else:
+                    app.converse(text)
+            except Exception as exc:
+                lines.append(app._api_error(exc, app._provider_name()))
+            if self.syncer is not None:
+                self.syncer.touch()
+        new_files = [f for f in self.list_files() if f["name"] not in before]
+        brain = self.app.brain
+        return {
+            "text": "\n".join(lines).strip(),
+            "reply": self.app.last_reply,
+            "persona": brain.persona if brain else "jarvis",
+            "title": PERSONAS[brain.persona]["title"] if brain else "",
+            "files": new_files,
+        }
+
+    def poll(self) -> dict:
+        with self.lock:
+            due = self.app.memory.take_due_reminders()
+        if due and self.syncer is not None:
+            self.syncer.touch()
+        return {"reminders": [r["text"] for r in due]}
+
+
+def make_handler(web: WebApp):
+    auth = web.auth
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "Machine"
+        sys_version = ""
+        protocol_version = "HTTP/1.1"
+        timeout = 30                      # drop connections that stall (slow-loris)
+
+        def log_message(self, fmt, *args):            # never log paths with tokens or message text
+            return
+
+        # ---- helpers ------------------------------------------------------------------
+        def _ip(self) -> str:
+            fwd = self.headers.get("X-Forwarded-For", "")
+            return fwd.split(",")[-1].strip() if fwd else self.client_address[0]
+
+        def _headers(self, status: int, ctype: str, length: int, extra: dict | None = None, cache: bool = False):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(length))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; "
+                             "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            if not cache:
+                self.send_header("Cache-Control", "no-store")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+
+        def _json(self, status: int, data: dict, extra: dict | None = None):
+            body = json.dumps(data).encode()
+            if status >= 400:                     # an unread request body must not confuse the next request
+                self.close_connection = True
+                extra = dict(extra or {}, Connection="close")
+            self._headers(status, "application/json", len(body), extra)
+            self.wfile.write(body)
+
+        def _cookie(self) -> str | None:
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                k, _, v = part.strip().partition("=")
+                if k == "machine_session":
+                    return v
+            return None
+
+        def _authed(self) -> bool:
+            return auth.valid(self._cookie())
+
+        def _csrf_ok(self) -> bool:
+            return self.headers.get("X-Machine") == "1"
+
+        def _body(self, limit: int) -> bytes | None:
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return None
+            if n < 0 or n > limit:
+                return None
+            return self.rfile.read(n)
+
+        def _need_auth(self) -> bool:
+            if not self._authed():
+                self._json(401, {"error": "login required"})
+                return False
+            return True
+
+        # ---- GET -----------------------------------------------------------------------------
+        def do_GET(self):
+            url = urlparse(self.path)
+            path = url.path
+            if path in STATIC_FILES:
+                name, ctype = STATIC_FILES[path]
+                data = (STATIC / name).read_bytes()
+                return self._headers(200, ctype, len(data), cache=False) or self.wfile.write(data)
+            if path == "/healthz":
+                return self._json(200, {"ok": True})
+            if path == "/api/state":
+                if not self._need_auth():
+                    return
+                return self._json(200, web.state())
+            if path == "/api/poll":
+                if not self._need_auth():
+                    return
+                return self._json(200, web.poll())
+            if path == "/api/files":
+                if not self._need_auth():
+                    return
+                return self._json(200, {"files": web.list_files()})
+            if path.startswith("/api/files/"):
+                if not self._need_auth():
+                    return
+                name = safe_filename(path[len("/api/files/"):])
+                target = (web.workspace / name).resolve()
+                if not target.is_file() or not target.is_relative_to(web.workspace):
+                    return self._json(404, {"error": "no such file"})
+                ext = target.suffix.lower()
+                ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+                disp = "inline" if ext in INLINE_TYPES else "attachment"
+                data = target.read_bytes()
+                return self._headers(200, ctype, len(data), {"Content-Disposition": f'{disp}; filename="{name}"'}) \
+                    or self.wfile.write(data)
+            self._json(404, {"error": "not found"})
+
+        # ---- POST ----------------------------------------------------------------------------
+        def do_POST(self):
+            path = urlparse(self.path).path
+            if not self._csrf_ok():
+                return self._json(403, {"error": "bad request"})
+            if path == "/api/login":
+                raw = self._body(2000)
+                try:
+                    attempt = str(json.loads(raw or b"{}").get("password", ""))
+                except (ValueError, AttributeError):
+                    return self._json(400, {"error": "bad request"})
+                ip = self._ip()
+                if auth.locked(ip):
+                    return self._json(429, {"error": "Too many wrong passwords. Try again in 15 minutes."})
+                if not auth.check(ip, attempt):
+                    time.sleep(0.5)
+                    return self._json(401, {"error": "Wrong password."})
+                flags = "HttpOnly; SameSite=Strict; Path=/; Max-Age=%d" % SESSION_SECONDS
+                if web.secure_cookie:
+                    flags += "; Secure"
+                return self._json(200, {"ok": True}, {"Set-Cookie": f"machine_session={auth.token()}; {flags}"})
+            if path == "/api/logout":
+                return self._json(200, {"ok": True}, {"Set-Cookie": "machine_session=; Max-Age=0; Path=/"})
+            if not self._need_auth():
+                return
+            if path == "/api/chat":
+                raw = self._body(MAX_CHAT_BYTES)
+                if raw is None:
+                    return self._json(413, {"error": "message too long"})
+                try:
+                    text = str(json.loads(raw).get("text", ""))
+                except (ValueError, AttributeError):
+                    return self._json(400, {"error": "bad request"})
+                if not web.rate_ok():
+                    return self._json(429, {"error": "Slow down a little."})
+                try:
+                    return self._json(200, web.chat(text))
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
+            if path == "/api/upload":
+                qs = parse_qs(urlparse(self.path).query)
+                name = safe_filename((qs.get("name") or ["file"])[0])
+                if os.path.splitext(name)[1] not in UPLOAD_TYPES:
+                    return self._json(415, {"error": "That file type is not supported."})
+                data = self._body(MAX_UPLOAD_BYTES)
+                if not data:
+                    return self._json(413, {"error": "File is empty or larger than 15 MB."})
+                target, n = web.workspace / name, 1
+                while target.exists():
+                    n += 1
+                    target = web.workspace / f"{Path(name).stem}-{n}{Path(name).suffix}"
+                target.write_bytes(data)
+                return self._json(200, {"name": target.name})
+            self._json(404, {"error": "not found"})
+
+    return Handler
+
+
+class QuietServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):      # a phone dropping off the network is normal
+        import sys
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def make_server(web: WebApp, host: str = "0.0.0.0", port: int = 8000) -> ThreadingHTTPServer:
+    server = QuietServer((host, port), make_handler(web))
+    server.daemon_threads = True
+    return server
+
+
+def build_web(cfg_loader=None):
+    """Create the real server from environment variables (used by server.py)."""
+    from .app import build_app
+    from .sync import Syncer, make_store, restore_if_empty
+
+    from .config import Config
+    cfg = Config.load()
+    password = os.environ.get("MACHINE_WEB_PASSWORD", "")
+    Auth(password)                                      # fail fast with a clear message
+    store = make_store(cfg)                             # Neon if DATABASE_URL is set, else Upstash, else none
+    db = cfg.data_dir / "machine.db"
+    if restore_if_empty(db, store):
+        print("Restored memory from the cloud store.")
+    app = build_app()
+    syncer = Syncer(app.memory, store) if store is not None else None
+    if syncer is not None:
+        syncer.dirty = False
+        syncer.start_background()
+    secure = os.environ.get("MACHINE_WEB_INSECURE", "").strip() != "1"
+    return WebApp(app, password, syncer, secure_cookie=secure), syncer

@@ -1,0 +1,274 @@
+"""Long-term memory: facts the machine learns about you, plus a log of past turns.
+
+Storage is a single SQLite file, so it survives restarts and needs no server.
+Retrieval is keyword overlap, which is light enough for an 8 GB laptop.
+"""
+from __future__ import annotations
+
+import functools
+import re
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS facts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    category TEXT NOT NULL DEFAULT 'general',
+    content TEXT NOT NULL,
+    uses INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL
+);
+"""
+
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    placed REAL NOT NULL, match TEXT NOT NULL, market TEXT NOT NULL DEFAULT '',
+    selection TEXT NOT NULL, odds REAL NOT NULL, stake REAL NOT NULL, prob REAL,
+    status TEXT NOT NULL DEFAULT 'open', profit REAL, settled REAL, note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created REAL NOT NULL, due REAL NOT NULL, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+    searches INTEGER NOT NULL DEFAULT 0, images INTEGER NOT NULL DEFAULT 0,
+    usd REAL NOT NULL DEFAULT 0, priced INTEGER NOT NULL DEFAULT 1
+);
+"""
+
+CORE_CATEGORIES = ("profile", "preference")
+
+_WORD = re.compile(r"[a-z0-9']+")
+_STOP = {
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "is", "are", "was",
+    "were", "be", "it", "this", "that", "with", "as", "at", "by", "my", "me", "i",
+    "you", "your", "do", "does", "did", "what", "how", "why", "can", "about", "from",
+}
+
+
+def _tokens(text: str) -> set[str]:
+    return {w for w in _WORD.findall(text.lower()) if w not in _STOP and len(w) > 1}
+
+
+class Memory:
+    def __init__(self, path: str | Path):
+        self.path = str(path)
+        self._lock = threading.RLock()          # the reminder thread shares this connection
+        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+        self.db.commit()
+
+    # ---- facts -----------------------------------------------------------
+    def add_fact(self, content: str, category: str = "general") -> int:
+        content = content.strip()
+        if not content:
+            raise ValueError("empty fact")
+        category = (category or "general").strip().lower()
+        row = self.db.execute(
+            "SELECT id FROM facts WHERE lower(content) = lower(?)", (content,)
+        ).fetchone()
+        if row:
+            return row["id"]
+        cur = self.db.execute(
+            "INSERT INTO facts (ts, category, content) VALUES (?, ?, ?)",
+            (time.time(), category, content),
+        )
+        self.db.commit()
+        return cur.lastrowid
+
+    def search(self, query: str, limit: int = 5) -> list[dict]:
+        q = _tokens(query)
+        if not q:
+            return []
+        scored = []
+        for r in self.db.execute("SELECT * FROM facts"):
+            overlap = len(q & _tokens(r["content"] + " " + r["category"]))
+            if overlap:
+                scored.append((overlap + min(r["uses"], 5) * 0.05, dict(r)))
+        scored.sort(key=lambda t: t[0], reverse=True)
+        hits = [d for _, d in scored[:limit]]
+        for d in hits:
+            self.db.execute("UPDATE facts SET uses = uses + 1 WHERE id = ?", (d["id"],))
+        if hits:
+            self.db.commit()
+        return hits
+
+    def core_facts(self, limit: int = 10) -> list[dict]:
+        marks = ",".join("?" for _ in CORE_CATEGORIES)
+        rows = self.db.execute(
+            f"SELECT * FROM facts WHERE category IN ({marks}) ORDER BY ts DESC LIMIT ?",
+            (*CORE_CATEGORIES, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_facts(self, limit: int = 200) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT * FROM facts ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def forget(self, fact_id: int) -> bool:
+        cur = self.db.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    # ---- conversation log ------------------------------------------------
+    def log_turn(self, user_text: str, assistant_text: str) -> None:
+        now = time.time()
+        self.db.execute(
+            "INSERT INTO turns (ts, role, content) VALUES (?, 'user', ?)", (now, user_text)
+        )
+        self.db.execute(
+            "INSERT INTO turns (ts, role, content) VALUES (?, 'assistant', ?)",
+            (now, assistant_text),
+        )
+        self.db.commit()
+
+    def recent_turns(self, n_messages: int) -> list[dict]:
+        """Last n messages as API-ready dicts, always starting with a user message."""
+        rows = self.db.execute(
+            "SELECT role, content FROM turns ORDER BY id DESC LIMIT ?", (n_messages,)
+        ).fetchall()
+        msgs = [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+        while msgs and msgs[0]["role"] != "user":
+            msgs.pop(0)
+        return msgs
+
+    def clear_turns(self) -> None:
+        self.db.execute("DELETE FROM turns")
+        self.db.commit()
+
+    # ---- small key/value settings (persona names ...) ---------------------------
+    def kv_get(self, key: str, default: str = "") -> str:
+        row = self.db.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def kv_set(self, key: str, value: str) -> None:
+        if value:
+            self.db.execute("INSERT INTO kv (key, value) VALUES (?, ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+        else:
+            self.db.execute("DELETE FROM kv WHERE key = ?", (key,))
+        self.db.commit()
+
+    # ---- bets -----------------------------------------------------------------------
+    def add_bet(self, match: str, selection: str, odds: float, stake: float, market: str = "",
+                prob: float | None = None, note: str = "") -> int:
+        if odds <= 1.0:
+            raise ValueError("decimal odds must be above 1.0")
+        if stake <= 0:
+            raise ValueError("stake must be above 0")
+        if prob is not None and not 0 < prob < 1:
+            raise ValueError("prob must be between 0 and 1 (for example 0.55)")
+        cur = self.db.execute(
+            "INSERT INTO bets (placed, match, market, selection, odds, stake, prob, note) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (time.time(), match.strip(), market.strip(), selection.strip(), float(odds), float(stake),
+             prob, note.strip()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def settle_bet(self, bet_id: int, result: str) -> dict:
+        row = self.db.execute("SELECT * FROM bets WHERE id = ?", (int(bet_id),)).fetchone()
+        if row is None:
+            raise ValueError(f"no bet with id {bet_id}")
+        result = result.strip().lower()
+        if result in ("win", "won", "w"):
+            status, profit = "won", row["stake"] * (row["odds"] - 1)
+        elif result in ("loss", "lost", "lose", "l"):
+            status, profit = "lost", -row["stake"]
+        elif result in ("void", "push", "refund", "cancelled", "canceled"):
+            status, profit = "void", 0.0
+        else:
+            raise ValueError("result must be won, lost or void")
+        self.db.execute("UPDATE bets SET status = ?, profit = ?, settled = ? WHERE id = ?",
+                        (status, round(profit, 2), time.time(), row["id"]))
+        self.db.commit()
+        return {"id": row["id"], "status": status, "profit": round(profit, 2)}
+
+    def list_bets(self, status: str = "all", limit: int = 50) -> list[dict]:
+        sql, args = "SELECT * FROM bets", []
+        if status in ("open", "won", "lost", "void"):
+            sql += " WHERE status = ?"
+            args.append(status)
+        rows = self.db.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, int(limit))).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_bet(self, bet_id: int) -> bool:
+        cur = self.db.execute("DELETE FROM bets WHERE id = ?", (int(bet_id),))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    # ---- reminders -------------------------------------------------------------------
+    def add_reminder(self, due: float, text: str) -> int:
+        if not text.strip():
+            raise ValueError("a reminder needs some text")
+        cur = self.db.execute("INSERT INTO reminders (created, due, text) VALUES (?, ?, ?)",
+                              (time.time(), float(due), text.strip()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def pending_reminders(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM reminders WHERE done = 0 ORDER BY due")]
+
+    def take_due_reminders(self, now: float | None = None) -> list[dict]:
+        """Reminders that are due: marked done and returned."""
+        now = time.time() if now is None else now
+        rows = [dict(r) for r in self.db.execute(
+            "SELECT * FROM reminders WHERE done = 0 AND due <= ? ORDER BY due", (now,))]
+        for r in rows:
+            self.db.execute("UPDATE reminders SET done = 1 WHERE id = ?", (r["id"],))
+        if rows:
+            self.db.commit()
+        return rows
+
+    def cancel_reminder(self, reminder_id: int) -> bool:
+        cur = self.db.execute("UPDATE reminders SET done = 1 WHERE id = ? AND done = 0", (int(reminder_id),))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    # ---- usage and cost -----------------------------------------------------------------
+    def log_usage(self, provider: str, model: str, input_tokens: int, output_tokens: int,
+                  searches: int = 0, images: int = 0, usd: float = 0.0, priced: bool = True) -> None:
+        self.db.execute(
+            "INSERT INTO usage (ts, provider, model, input_tokens, output_tokens, searches, images, usd, priced) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (time.time(), provider, model, int(input_tokens), int(output_tokens), int(searches), int(images),
+             float(usd), 1 if priced else 0))
+        self.db.commit()
+
+    def usage_totals(self, since: float = 0.0) -> dict:
+        r = self.db.execute(
+            "SELECT COUNT(*) n, COALESCE(SUM(input_tokens),0) i, COALESCE(SUM(output_tokens),0) o, "
+            "COALESCE(SUM(searches),0) s, COALESCE(SUM(images),0) im, COALESCE(SUM(usd),0) usd, "
+            "COALESCE(SUM(CASE WHEN priced = 0 THEN input_tokens + output_tokens ELSE 0 END),0) unpriced "
+            "FROM usage WHERE ts >= ?", (since,)).fetchone()
+        return {"calls": r["n"], "input_tokens": r["i"], "output_tokens": r["o"], "searches": r["s"],
+                "images": r["im"], "usd": round(r["usd"], 4), "unpriced_tokens": r["unpriced"]}
+
+
+def _locked(fn):
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
+for _name, _fn in list(vars(Memory).items()):
+    if callable(_fn) and not _name.startswith("_"):
+        setattr(Memory, _name, _locked(_fn))

@@ -1,0 +1,5 @@
+sounddevice
+numpy
+faster-whisper
+# Alternative speech recognition (needs internet, set MACHINE_STT=google in .env):
+# SpeechRecognition

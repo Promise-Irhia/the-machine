@@ -1,0 +1,24 @@
+# Render Blueprint: one free web service. Secrets are typed into Render's dashboard, never stored here.
+services:
+  - type: web
+    name: the-machine
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements-web.txt
+    startCommand: python server.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: MACHINE_PROVIDER
+        value: openai
+      - key: MACHINE_OPENAI_MODEL
+        value: gpt-6.1-terra
+      - key: MACHINE_OPENAI_REASONING
+        value: low
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: MACHINE_WEB_PASSWORD
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: MACHINE_BUDGET_USD
+        sync: false
