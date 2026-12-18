@@ -99,8 +99,6 @@ class Config:
     web_search: bool = True             # OpenAI web search; the model decides when a question needs it
     image_model: str = "gpt-image-2.6-flare"   # OpenAI image model (names change; see .env.example)
     image_quality: str = "auto"                # auto lets the model pick; low is cheapest; high costs most
-    local_url: str = "http://localhost:11434/v1"   # Ollama; LM Studio is http://localhost:1234/v1
-    local_model: str = "qwen3.5:4b"            # a small model that fits in 8 GB of RAM
     budget_usd: float | None = None            # warn when spending nears this (set to what you put on the key)
     price_in: float | None = None              # $ per million input tokens for a model without a known price
     price_out: float | None = None
@@ -137,8 +135,6 @@ class Config:
             max_searches=int(env("MACHINE_MAX_SEARCHES", "3")),
             image_model=env("MACHINE_IMAGE_MODEL", "gpt-image-2.6-flare").strip(),
             image_quality=env("MACHINE_IMAGE_QUALITY", "auto").strip().lower() or "auto",
-            local_url=env("MACHINE_LOCAL_URL", "http://localhost:11434/v1").strip(),
-            local_model=env("MACHINE_LOCAL_MODEL", "qwen3.5:4b").strip(),
             budget_usd=_opt_float(env("MACHINE_BUDGET_USD")),
             price_in=_opt_float(env("MACHINE_PRICE_IN")),
             price_out=_opt_float(env("MACHINE_PRICE_OUT")),

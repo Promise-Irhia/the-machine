@@ -33,7 +33,6 @@ class Brain:
         else:
             self.provider, self.model = "custom", config.model
         self.client = client
-        self.online_provider = self.provider if self.provider in ("anthropic", "openai") else None
         self.persona = "jarvis"
         self.settings = dict(DEFAULT_SETTINGS)
         self.voice = False   # True while talking by voice: replies become short and speakable
@@ -59,28 +58,15 @@ class Brain:
         self.settings[key] = max(0, min(100, int(value)))
 
     def switch_provider(self, name: str) -> None:
-        """Change which model answers: anthropic, openai (need keys in .env) or local (Ollama/LM Studio)."""
+        """Change which model answers: anthropic or openai (each needs its key in .env)."""
         name = name.strip().lower()
-        if name not in ("anthropic", "openai", "local"):
-            raise ValueError("Choose anthropic, openai or local.")
+        if name not in ("anthropic", "openai"):
+            raise ValueError("Choose anthropic or openai.")
         if name == "anthropic" and not self.config.api_key:
             raise ValueError("There is no ANTHROPIC_API_KEY in .env.")
         if name == "openai" and not self.config.openai_api_key:
             raise ValueError("There is no OPENAI_API_KEY in .env.")
-        client, model = make_client(name, self.config)
-        if name == "local":
-            try:
-                have = client.list_models()
-            except Exception as exc:
-                raise ValueError(
-                    f"I can't reach a local model server at {self.config.local_url} ({type(exc).__name__}). "
-                    "Install Ollama from ollama.com, start it, and download a model, e.g. "
-                    f"ollama pull {self.config.local_model}") from exc
-            if model not in have and have:
-                model = have[0]                 # use what is installed rather than fail on the default name
-        if self.provider in ("anthropic", "openai"):
-            self.online_provider = self.provider
-        self.client, self.model = client, model
+        self.client, self.model = make_client(name, self.config)
         self.provider = name
 
     # ---- names the user gave the personalities ----------------------------------------
@@ -113,7 +99,7 @@ class Brain:
         else:                                   # Anthropic-style usage object
             i, o, n = getattr(u, "input_tokens", 0), getattr(u, "output_tokens", 0), 0
         if isinstance(i, int) and isinstance(o, int):
-            self.meter.record(self.provider if self.provider in ("anthropic", "openai", "local") else "other",
+            self.meter.record(self.provider if self.provider in ("anthropic", "openai") else "other",
                               self.model, i, o, n if isinstance(n, int) else 0)
 
     def _vision(self, image: dict, question: str) -> str:

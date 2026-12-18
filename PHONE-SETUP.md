@@ -16,7 +16,7 @@ already use (the phone app spends the same OpenAI credit; `/cost` works there to
 - **Voice** uses Chrome's own listening and your phone's voices, so it needs Chrome and internet. There is no
   "hey jarvis" on the phone; tap the microphone (or turn on Conversation mode in Settings). The voices are your
   phone's, not the Piper ones from the PC.
-- **PC-only features are off on the phone**: screen look, opening apps, offline mode, /add. Everything else
+- **PC-only features are off on the phone**: screen look, opening apps, /add. Everything else
   works, including search, files (the paperclip sends photos and documents), the bet tracker and personalities.
 - Render may ask you to add a payment method when you sign up. I could not confirm whether it does for the free
   plan. If it asks and you do not want to, stop there and tell me; there are other hosts.

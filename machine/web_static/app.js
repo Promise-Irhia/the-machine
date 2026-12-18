@@ -100,7 +100,8 @@ async function send(text) {
   const wait = addMsg("ai", "", { tag: personaLabel(state.persona) });
   wait.classList.add("typing");
   try {
-    const r = await api("/api/chat", { method: "POST", json: { text } });
+    const tz = (Intl.DateTimeFormat().resolvedOptions().timeZone) || "";
+    const r = await api("/api/chat", { method: "POST", json: { text, tz } });
     if (r.status === 401) { wait.remove(); showLogin(); return; }
     const data = await r.json();
     wait.remove();

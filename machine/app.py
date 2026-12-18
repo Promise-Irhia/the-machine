@@ -24,7 +24,6 @@ HELP = """Talking
 Commands
   /wake                  stay quiet until you say hey jarvis, then listen (Ctrl+C to stop)
   /listen                always listening: wakes when a sentence starts with a name (Guardian, Saint ...)
-  /offline               use the local model on this PC (no internet, no cost); /online goes back
   /voice                 talk with your microphone (say "stop listening" to leave, or press Ctrl+C)
   /speak on|off          have typed replies read aloud too
   /add <path>            copy a file (pdf, image, doc...) into the workspace so I can read it
@@ -40,8 +39,8 @@ Commands
   /voices                list the voices (natural Piper ones and Windows ones)
   /getvoices [list]      download the natural voices (needs: pip install -r requirements-piper.txt)
   /search [on|off]       live web search (OpenAI only); the AI uses it only when a question needs it
-  /provider [name]       show or switch the AI: anthropic (Claude), openai (ChatGPT API) or local
-  /models [name]         list the models available (OpenAI key, or installed locally), or switch to one
+  /provider [name]       show or switch the AI: anthropic (Claude) or openai (ChatGPT API)
+  /models [name]         list the OpenAI models your key can use, or switch to one for this session
   /reasoning [level]     OpenAI thinking effort: low (fast, cheap), medium, high, or default
   /personas              list personalities and their voices
   /persona <name>        switch personality (jarvis, tars, machine, guardian, sage, critic)
@@ -150,17 +149,8 @@ class App:
         status = getattr(exc, "status_code", None)
         head = f"Error talking to the API: {text}"
         kind = type(exc).__name__.lower()
-        if provider == "local":
-            if "connection" in kind or "timeout" in kind:
-                return (head + "\nThe local model server is not answering. Start Ollama (or LM Studio) and make sure "
-                        "the model is downloaded: ollama pull qwen3.5:4b")
-            if status == 404 or "not found" in low:
-                return (head + "\nThat model is not installed. Run /models to see what is, then /models <name>, "
-                        "or install one: ollama pull qwen3.5:4b")
-            return head
         if "connection" in kind or "timeout" in kind:
-            return (head + "\nCould not reach the internet or the API. If you are offline, type /offline to use "
-                    "the local model.")
+            return head + "\nCould not reach the internet or the API. Check your connection and try again."
         if provider == "openai":
             if status == 401 or "incorrect api key" in low or "invalid_api_key" in low:
                 return (head + "\nAuthentication failed: OpenAI rejected your key. Check OPENAI_API_KEY in .env "
@@ -190,11 +180,10 @@ class App:
             self.out("No AI is connected yet. Put a real key in .env and restart.")
             return
         have = [n for n, k in (("anthropic", self.cfg.api_key), ("openai", self.cfg.openai_api_key)) if k]
-        have.append("local")
         if not rest:
             self.out(f"Provider: {self.brain.provider} ({self.brain.model}). Keys found for: "
                      f"{', '.join(have) or 'none'}.")
-            self.out("Switch with /provider openai, /provider anthropic or /provider local (or /offline).")
+            self.out("Switch with /provider openai or /provider anthropic.")
             return
         try:
             self.brain.switch_provider(rest)
@@ -203,27 +192,6 @@ class App:
             self.out("That provider's package is missing. Run:  pip install -r requirements.txt")
         except ValueError as exc:
             self.out(str(exc))
-
-    def _offline_command(self) -> None:
-        if self.brain is None:
-            self.out("No AI is connected yet. For offline use, set MACHINE_PROVIDER=local in .env and restart.")
-            return
-        self._provider_command("local")
-        if self.brain.provider == "local":
-            self.out("Offline mode: answers come from the model on this PC. It is smaller than ChatGPT or "
-                     "Claude, so expect simpler answers, no live web search and weaker use of tools "
-                     "(the betting calculators may need /tool). Type /online to go back.")
-
-    def _online_command(self) -> None:
-        if self.brain is None or self.brain.provider != "local":
-            self.out("Already online.")
-            return
-        target = self.brain.online_provider or ("openai" if self.cfg.openai_api_key else
-                                                "anthropic" if self.cfg.api_key else None)
-        if target is None:
-            self.out("There is no online key in .env (ANTHROPIC_API_KEY or OPENAI_API_KEY).")
-            return
-        self._provider_command(target)
 
     REASONING_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
 
@@ -415,21 +383,19 @@ class App:
         self.out("Change one with /name <persona> <name>.")
 
     def _models_command(self, rest: str) -> None:
-        if self.brain is None or self.brain.provider not in ("openai", "local"):
-            self.out("This works while the OpenAI or local provider is active. Use /provider openai first.")
+        if self.brain is None or self.brain.provider != "openai":
+            self.out("This works while the OpenAI provider is active. Use /provider openai first.")
             return
         if rest:
             self.brain.model = rest
-            var = "MACHINE_LOCAL_MODEL" if self.brain.provider == "local" else "MACHINE_OPENAI_MODEL"
-            self.out(f"Model for this session: {rest}. Put {var}={rest} in .env to keep it.")
+            self.out(f"Model for this session: {rest}. Put MACHINE_OPENAI_MODEL={rest} in .env to keep it.")
             return
         try:
             ids = self.brain.client.list_models()
         except Exception as exc:
             self.out(self._api_error(exc, self.brain.provider))
             return
-        where = "installed on this PC" if self.brain.provider == "local" else "your OpenAI key can use"
-        self.out(f"Models {where}:" if ids else "No models found.")
+        self.out("Models your OpenAI key can use:" if ids else "No chat models found for this key.")
         for model_id in ids:
             self.out(f"  {model_id}{'   <- current' if model_id == self.brain.model else ''}")
         self.out("Switch now with /models <name>, or set MACHINE_OPENAI_MODEL in .env.")
@@ -478,7 +444,7 @@ class App:
     # ---- voice ------------------------------------------------------------------------
     def _start_listener(self) -> bool:
         if self.brain is None:
-            self.out("Voice needs an AI connected (an API key, or a local model: /offline).")
+            self.out("Voice needs an AI connected (an API key in .env).")
             return False
         if self.listener_factory is None:
             self.out("Voice is not set up.")
@@ -726,10 +692,6 @@ class App:
             self.voice_loop(wake=True)
         elif cmd == "listen":
             self.voice_loop(by_name=True)
-        elif cmd == "offline":
-            self._offline_command()
-        elif cmd == "online":
-            self._online_command()
         elif cmd == "speak":
             if rest not in ("on", "off"):
                 self.out("Usage: /speak on   or   /speak off")

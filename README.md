@@ -33,8 +33,7 @@ A personal AI that runs from your laptop but thinks through the Anthropic API, s
   most importantly, what its probability estimates *predicted* against what happened. Under about 30 bets the
   honest answer is always "too few to say". It will not encourage chasing losses.
 - **Cost meter.** `/cost` shows session, month and all-time spend (tokens, searches, images). Put
-  `MACHINE_BUDGET_USD=4.63` in `.env` (whatever you loaded) to get a warning at 80% and 100%. Offline answers
-  are free. The OpenAI dashboard remains the exact figure.
+  `MACHINE_BUDGET_USD=4.63` in `.env` (whatever you loaded) to get a warning at 80% and 100%. The OpenAI dashboard remains the exact figure.
 - **Reminders and timers.** "Remind me at 5 pm to call mum", "set a timer for 10 minutes". Spoken and printed
   when due while the app is running (any mode, including `--wake`). Reminders that came due while it was closed
   appear at the next start. `/reminders` lists them; `/reminders cancel 3` cancels one.
@@ -49,7 +48,7 @@ A personal AI that runs from your laptop but thinks through the Anthropic API, s
   and "let me talk to Saint Michael" (or just "Michael") works. `/names` lists them, `/name guardian clear`
   removes one. Restart voice mode afterwards so the microphone learns the name.
 
-## New in v0.6: wake word and offline mode
+## New in v0.6: wake word
 
 **Wake word.** `pip install -r requirements-wake.txt`, then `python run.py --wake` (or `/wake`, or double-click
 `start-machine-wake.bat`). It stays quiet and uses almost no CPU until it hears a phrase, says "Yes?", listens,
@@ -66,17 +65,6 @@ separately; point `MACHINE_WAKE_MODEL` at that .onnx file if you ever get one). 
 
 Only "hey jarvis" is on by default. Add more with `MACHINE_WAKE_WORDS=hey_jarvis,hey_mycroft,hey_rhasspy,alexa`.
 If it triggers by accident raise `MACHINE_WAKE_THRESHOLD` (0.5 -> 0.7); if it misses you, lower it.
-
-**Offline mode.** Run a small model on your PC with Ollama (free, ollama.com), then type `/offline`.
-`/online` goes back. Suggested for 8 GB of RAM:
-
-    ollama pull qwen3.5:4b        (about 3.3 GB; supports tools)
-
-Others that fit: `llama3.2:3b` (fastest), `phi4-mini`, `gemma3:4b`, `qwen3:4b`. `/models` lists what you have and
-`/models <name>` switches. It also works with LM Studio (set `MACHINE_LOCAL_URL=http://localhost:1234/v1`).
-Offline answers are simpler than ChatGPT or Claude, there is no live search, and small models use the betting
-tools less reliably. Whisper (hearing) and Piper (voices) already work without internet, so voice works offline too.
-Set `MACHINE_PROVIDER=local` to start offline.
 
 ## New in v0.5: files and images
 

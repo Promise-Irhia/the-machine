@@ -28,8 +28,6 @@ class CostMeter:
         self._warned: set[int] = set()
 
     def price_for(self, provider: str, model: str):
-        if provider == "local":
-            return (0.0, 0.0)
         if model in PRICES:
             return PRICES[model]
         for name, price in PRICES.items():          # dated snapshots such as gpt-6.1-terra-2026-09-08
@@ -79,7 +77,7 @@ class CostMeter:
             if spent >= self.budget * level / 100 and level not in self._warned:
                 self._warned.update({level} | ({80} if level == 100 else set()))
                 if level == 100:
-                    return f"Budget reached: about ${spent:.2f} of ${self.budget:.2f} spent. Add credit, or /offline."
+                    return f"Budget reached: about ${spent:.2f} of ${self.budget:.2f} spent. Add credit to your OpenAI account."
                 return f"Heads up: about ${spent:.2f} of your ${self.budget:.2f} budget is used (80%)."
         return None
 
@@ -103,5 +101,5 @@ class CostMeter:
             lines.append(f"  budget ${self.budget:.2f}: about ${max(left, 0):.2f} left")
         else:
             lines.append("  Tip: set MACHINE_BUDGET_USD=4.63 in .env to get a warning before the money runs out.")
-        lines.append("  Local (offline) answers are free. The OpenAI dashboard is the exact figure.")
+        lines.append("  The OpenAI dashboard is the exact figure.")
         return "\n".join(lines)

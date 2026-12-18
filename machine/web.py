@@ -107,6 +107,7 @@ class WebApp:
         self.auth = Auth(password, clock)
         self.secure_cookie = secure_cookie
         self.lock = threading.Lock()
+        self.tz = None
         self._chats: deque = deque()
         # things that act on the server itself are switched off: the phone must never open or read the server
         app.tools.confirm = lambda prompt: False
@@ -147,10 +148,26 @@ class WebApp:
                 out.append({"name": p.name, "bytes": p.stat().st_size})
         return out[:200]
 
-    def chat(self, text: str) -> dict:
+    def set_timezone(self, tz: str | None) -> bool:
+        """Use the phone's time zone for 'remind me at 5 pm', 'good morning' and the clock (the host runs on UTC)."""
+        if not tz or len(tz) > 64 or not re.fullmatch(r"[A-Za-z0-9_+\-/]+", tz):
+            return False
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(tz)
+        except Exception:
+            return False
+        os.environ["TZ"] = tz
+        if hasattr(time, "tzset"):
+            time.tzset()
+        self.tz = tz
+        return True
+
+    def chat(self, text: str, tz: str | None = None) -> dict:
         text = (text or "").strip()
         if not text:
             raise ValueError("empty message")
+        self.set_timezone(tz)
         before = {f["name"] for f in self.list_files()}
         lines: list[str] = []
         with self.lock:
@@ -324,13 +341,14 @@ def make_handler(web: WebApp):
                 if raw is None:
                     return self._json(413, {"error": "message too long"})
                 try:
-                    text = str(json.loads(raw).get("text", ""))
+                    body = json.loads(raw)
+                    text, tz = str(body.get("text", "")), body.get("tz")
                 except (ValueError, AttributeError):
                     return self._json(400, {"error": "bad request"})
                 if not web.rate_ok():
                     return self._json(429, {"error": "Slow down a little."})
                 try:
-                    return self._json(200, web.chat(text))
+                    return self._json(200, web.chat(text, tz if isinstance(tz, str) else None))
                 except ValueError as exc:
                     return self._json(400, {"error": str(exc)})
             if path == "/api/upload":

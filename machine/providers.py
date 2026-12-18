@@ -217,99 +217,9 @@ class OpenAIAdapter:
 
 # ---- choosing and building a provider ---------------------------------------------------
 
-# ---- a local model (Ollama, LM Studio) through the Chat Completions API -------------------
-_THINK = re.compile(r"<think>.*?</think>", re.S)
-
-
-def to_chat_messages(system: str, messages: list[dict]) -> list[dict]:
-    """Brain dialect -> Chat Completions messages (tool calls and tool results included)."""
-    out: list[dict] = [{"role": "system", "content": system}]
-    for m in messages:
-        role, content = m["role"], m["content"]
-        if isinstance(content, str):
-            out.append({"role": role, "content": content})
-            continue
-        text, calls, parts, results = [], [], [], []
-        for block in content:
-            kind = _get(block, "type")
-            if kind == "text":
-                text.append(_get(block, "text", ""))
-                parts.append({"type": "text", "text": _get(block, "text", "")})
-            elif kind == "tool_use":
-                calls.append({"id": _get(block, "id"), "type": "function", "function": {
-                    "name": _get(block, "name"), "arguments": json.dumps(_get(block, "input") or {})}})
-            elif kind == "tool_result":
-                results.append({"role": "tool", "tool_call_id": _get(block, "tool_use_id"),
-                                "content": str(_get(block, "content", ""))})
-            elif kind == "image":
-                src = _get(block, "source") or {}
-                parts.append({"type": "image_url", "image_url": {
-                    "url": f"data:{src.get('media_type', 'image/png')};base64,{src.get('data', '')}"}})
-        if results:
-            out.extend(results)
-        elif role == "assistant":
-            msg = {"role": "assistant", "content": "".join(text) or None}
-            if calls:
-                msg["tool_calls"] = calls
-            out.append(msg)
-        elif any(p["type"] == "image_url" for p in parts):
-            out.append({"role": role, "content": parts})
-        else:
-            out.append({"role": role, "content": "".join(text)})
-    return out
-
-
-class LocalAdapter:
-    """Looks like the Anthropic client but talks to a local OpenAI-compatible server (Ollama, LM Studio)."""
-
-    def __init__(self, client):
-        self.client = client
-        self.tools_ok = True            # turned off for the session if the model refuses tools
-        self.messages = _Messages(self)
-
-    def _create(self, model, max_tokens, system, messages, tools=None, **_ignored):
-        kwargs = {"model": model, "messages": to_chat_messages(system, messages), "max_tokens": int(max_tokens)}
-        if tools and self.tools_ok:
-            kwargs["tools"] = [{"type": "function", "function": {
-                "name": t["name"], "description": t.get("description", ""),
-                "parameters": t.get("input_schema") or {"type": "object", "properties": {}}}} for t in tools]
-        try:
-            resp = self.client.chat.completions.create(**kwargs)
-        except Exception as exc:
-            if "tools" in kwargs and "tool" in str(exc).lower() and "support" in str(exc).lower():
-                self.tools_ok = False   # this model cannot call tools: carry on as plain chat
-                kwargs.pop("tools")
-                resp = self.client.chat.completions.create(**kwargs)
-            else:
-                raise
-        msg = _get(_get(resp, "choices")[0], "message")
-        blocks: list = []
-        text = _THINK.sub("", _get(msg, "content") or "").strip()
-        if text:
-            blocks.append(TextBlock(text))
-        calls = _get(msg, "tool_calls") or []
-        for call in calls:
-            fn = _get(call, "function")
-            try:
-                args = json.loads(_get(fn, "arguments") or "{}")
-            except (TypeError, ValueError):
-                args = {}
-            blocks.append(ToolUseBlock(_get(call, "id") or f"call_{len(blocks)}", _get(fn, "name"),
-                                       args if isinstance(args, dict) else {}))
-        u = _get(resp, "usage")
-        usage = {"input": int(_get(u, "prompt_tokens", 0) or 0), "output": int(_get(u, "completion_tokens", 0) or 0),
-                 "searches": 0} if u is not None else {}
-        return Reply("tool_use" if calls else "end_turn", BlockList(blocks), usage)
-
-    def list_models(self) -> list[str]:
-        return sorted(_get(m, "id") for m in self.client.models.list())
-
-
 def resolve_provider(cfg) -> str | None:
-    """'anthropic', 'openai', 'local', or None when no usable key exists for the chosen provider."""
+    """'anthropic', 'openai', or None when no usable key exists for the chosen provider."""
     choice = (getattr(cfg, "provider", "auto") or "auto").lower()
-    if choice == "local":
-        return "local"
     if choice == "anthropic":
         return "anthropic" if cfg.api_key else None
     if choice == "openai":
@@ -336,8 +246,4 @@ def make_client(provider: str, cfg):
                                 web_search=getattr(cfg, "web_search", True),
                                 max_searches=getattr(cfg, "max_searches", 3))
         return adapter, cfg.openai_model
-    if provider == "local":
-        import openai                       # the same package talks to Ollama / LM Studio
-        client = openai.OpenAI(api_key="local", base_url=cfg.local_url, timeout=300)
-        return LocalAdapter(client), cfg.local_model
-    raise ValueError(f"unknown provider {provider!r}; choose anthropic, openai or local")
+    raise ValueError(f"unknown provider {provider!r}; choose anthropic or openai")

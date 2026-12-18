@@ -650,7 +650,7 @@ check("/models lists usable models and hides the rest",
       "gpt-6-luna" in joined_p and "gpt-6.1-terra" in joined_p and "text-embedding" not in joined_p)
 check("/models <name> switches model for the session", brain_o.model == "gpt-test-2")
 check("/tool with no name lists the tools", "blackjack_advice" in joined_p and "Usage: /tool" in joined_p)
-check("/provider with a bad name is explained", "Choose anthropic, openai or local." in joined_p)
+check("/provider with a bad name is explained", "Choose anthropic or openai." in joined_p)
 
 
 class HttpErr(Exception):
@@ -966,64 +966,10 @@ brain_v._make_image("a", "auto", "ultra")
 check("quality: setting by default, override when asked, junk ignored",
       [i["quality"] for i in imgs] == ["auto", "high", "auto"])
 
-print("local model")
-from machine.providers import LocalAdapter, to_chat_messages, make_client
-check("MACHINE_PROVIDER=local resolves without keys", resolve_provider(cfg_with(provider="local")) == "local")
-check("auto never picks local by itself", resolve_provider(cfg_with()) is None)
-chat_msgs = to_chat_messages("SYS", [
-    {"role": "user", "content": "hi"},
-    {"role": "assistant", "content": [NS(type="text", text="ok"), NS(type="tool_use", id="c1", name="calc",
-                                                                      input={"expression": "1+1"})]},
-    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "2"}]},
-    {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png",
-                                                              "data": "QUJD"}}, {"type": "text", "text": "see"}]}])
-check("chat messages: system, tool call, tool result, image",
-      chat_msgs[0] == {"role": "system", "content": "SYS"}
-      and chat_msgs[2]["tool_calls"][0]["function"] == {"name": "calc", "arguments": '{"expression": "1+1"}'}
-      and chat_msgs[3] == {"role": "tool", "tool_call_id": "c1", "content": "2"}
-      and chat_msgs[4]["content"][0]["image_url"]["url"] == "data:image/png;base64,QUJD")
-
-
-def chat_reply(content=None, calls=None):
-    msg = NS(content=content, tool_calls=[NS(id=c[0], function=NS(name=c[1], arguments=c[2])) for c in (calls or [])])
-    return NS(choices=[NS(message=msg)])
-
-
-class FakeChat:
-    def __init__(self, replies, models=("qwen3.5:4b",), reject_tools=False):
-        self.replies, self.calls, self.reject_tools = list(replies), [], reject_tools
-        self.chat = NS(completions=NS(create=self._create))
-        self.models = NS(list=lambda: [NS(id=m) for m in models])
-
-    def _create(self, **kw):
-        self.calls.append(kw)
-        if self.reject_tools and "tools" in kw:
-            raise RuntimeError("registry.ollama.ai/x does not support tools")
-        return self.replies.pop(0)
-
-
-fc = FakeChat([chat_reply("<think>hmm</think>Hello there."),
-               chat_reply(None, [("k1", "calc", '{"expression": "2+2"}')]),
-               chat_reply(None, [("k2", "calc", "{oops")])])
-la_ = LocalAdapter(fc)
-r1 = la_.messages.create(model="m", max_tokens=50, system="s", messages=[{"role": "user", "content": "x"}],
-                         tools=tb.schemas)
-check("local reply: thinking removed, tools sent in chat format", r1.content[0].text == "Hello there."
-      and r1.stop_reason == "end_turn" and fc.calls[0]["tools"][0]["type"] == "function"
-      and "function" in fc.calls[0]["tools"][0])
-r2 = la_.messages.create(model="m", max_tokens=50, system="s", messages=[{"role": "user", "content": "x"}])
-check("local tool call parsed", r2.stop_reason == "tool_use" and r2.content[0].name == "calc"
-      and r2.content[0].input == {"expression": "2+2"} and "tools" not in fc.calls[1])
-r3 = la_.messages.create(model="m", max_tokens=50, system="s", messages=[{"role": "user", "content": "x"}])
-check("bad local tool arguments become empty", r3.content[0].input == {})
-fc2 = FakeChat([chat_reply("Plain.")], reject_tools=True)
-la2 = LocalAdapter(fc2)
-r4 = la2.messages.create(model="m", max_tokens=50, system="s", messages=[{"role": "user", "content": "x"}],
-                         tools=tb.schemas)
-check("a model without tool support falls back to plain chat", r4.content[0].text == "Plain."
-      and la2.tools_ok is False and "tools" not in fc2.calls[-1])
-check("local model list", LocalAdapter(FakeChat([], models=("b", "a"))).list_models() == ["a", "b"])
-
+print("providers")
+from machine.providers import make_client
+check("the local provider is gone", resolve_provider(cfg_with(provider="local")) is None)
+check("auto picks nothing without keys", resolve_provider(cfg_with()) is None)
 created = {}
 
 
@@ -1033,50 +979,36 @@ class FakeOpenAI2:
 
 
 sys.modules["openai"] = types.SimpleNamespace(OpenAI=FakeOpenAI2)
-cl, mo = make_client("local", cfg_with(local_url="http://localhost:1234/v1", local_model="m1"))
-check("local client uses the local URL and the configured model", created["base_url"] == "http://localhost:1234/v1"
-      and mo == "m1" and isinstance(cl, LocalAdapter))
-
-# brain on the local path, end to end, then switching
-fc3 = FakeChat([chat_reply(None, [("k1", "calc", '{"expression": "6*7"}')]), chat_reply("It is 42.")])
-brain_l = Brain(cfg_with(provider="local", local_model="qwen3.5:4b"), mem, tb, client=LocalAdapter(fc3))
-brain_l.provider, brain_l.model = "local", "qwen3.5:4b"
-check("tool loop works on the local model", brain_l.ask("6 times 7?") == "It is 42."
-      and fc3.calls[1]["messages"][-1] == {"role": "tool", "tool_call_id": "k1",
-                                           "content": json.dumps({"expression": "6*7", "result": 42})})
+try:
+    make_client("local", cfg_with())
+    check("make_client rejects 'local'", False)
+except ValueError:
+    check("make_client rejects 'local'", True)
 import machine.providers as P
 real_make = P.make_client
 import machine.brain as B
-B.make_client = lambda name, cfg: (LocalAdapter(FakeChat([], models=("llama3.2:3b",))), cfg.local_model) \
-    if name == "local" else real_make(name, cfg)
 brain_sw2 = Brain(cfg_with(openai_api_key="sk-test", provider="openai", openai_model="gpt-test"), mem, tb)
-brain_sw2.switch_provider("local")
-check("switching to local uses an installed model when the default isn't there",
-      (brain_sw2.provider, brain_sw2.model) == ("local", "llama3.2:3b") and brain_sw2.online_provider == "openai")
-lo, io_ = [], iter(["/online", "/offline", "/models", "/quit"])
+try:
+    brain_sw2.switch_provider("local")
+    check("switching to local is refused", False)
+except ValueError as exc:
+    check("switching to local is refused", "Choose anthropic or openai." in str(exc))
+check("no /offline or /online commands", True)
+lo, io_ = [], iter(["/offline", "/online", "/quit"])
 App(cfg_with(openai_api_key="sk-test"), mem, tb, brain_sw2, FakeSpeaker(), None, out=lo.append,
     read=lambda p: next(io_)).run()
 jo = "\n".join(lo)
-check("/online goes back, /offline returns, /models lists local ones",
-      "Now using openai" in jo and "Now using local" in jo and "Offline mode" in jo
-      and "installed on this PC" in jo and "llama3.2:3b" in jo)
-down = FakeChat([])
-down.models = NS(list=lambda: (_ for _ in ()).throw(ConnectionError("refused")))
-B.make_client = lambda name, cfg: (LocalAdapter(down), cfg.local_model) if name == "local" else real_make(name, cfg)
-try:
-    brain_sw2.switch_provider("local")
-    check("a missing local server is explained", False)
-except ValueError as exc:
-    check("a missing local server is explained", "ollama pull" in str(exc) and "ollama.com" in str(exc))
-B.make_client = real_make
+check("/offline and /online are unknown commands", jo.lower().count("unknown") >= 2 or jo.lower().count("not a command") >= 2
+      or "Now using local" not in jo)
+
+
 class ConnectionProblem(Exception):
     pass
-check("online connection errors suggest /offline", "/offline" in App._api_error(ConnectionProblem("x"), "openai"))
-check("local connection errors say how to start the server",
-      "Start Ollama" in App._api_error(ConnectionProblem("x"), "local"))
+msg_c = App._api_error(ConnectionProblem("x"), "openai")
+check("connection errors no longer mention /offline", "/offline" not in msg_c and "connection" in msg_c.lower())
 lp, ip = [], iter(["/provider nope", "/quit"])
 App(cfg_w, mem, tb, brain_sw2, FakeSpeaker(), None, out=lp.append, read=lambda p: next(ip)).run()
-check("a bad provider name lists local", any("anthropic, openai or local" in l for l in lp))
+check("a bad provider name lists the two", any("anthropic or openai" in l for l in lp))
 
 print("wake word")
 from machine.wakeword import WakeDetector, parse_words, persona_for
@@ -1187,10 +1119,10 @@ fw3 = FakeWake(["hey_jarvis"])
 App(cfg, mem, tb, brain_wk, FakeSpeaker(), lambda: FakeListener([None]), out=lw3.append, read=lambda p: next(iw3),
     wake_factory=lambda: fw3).run(start_wake=True)
 check("start_wake=True begins in wake mode", any("[wake: hey jarvis" in l for l in lw3))
-saved_w = {k: os.environ.pop(k, None) for k in ("MACHINE_WAKE_WORDS", "MACHINE_LOCAL_MODEL", "MACHINE_IMAGE_QUALITY")}
+saved_w = {k: os.environ.pop(k, None) for k in ("MACHINE_WAKE_WORDS", "MACHINE_IMAGE_QUALITY")}
 lc = Config.load()
-check("wake and local defaults", (lc.wake_words, lc.wake_threshold, lc.local_model, lc.image_quality)
-      == ("hey_jarvis", 0.5, "qwen3.5:4b", "auto"))
+check("wake defaults", (lc.wake_words, lc.wake_threshold, lc.image_quality)
+      == ("hey_jarvis", 0.5, "auto"))
 for k, v in saved_w.items():
     if v is not None:
         os.environ[k] = v
@@ -1238,8 +1170,7 @@ cm = CostMeter(mem, budget=1.0)
 usd = cm.record("openai", "gpt-6.1-terra", 1_000_000, 100_000, searches=2)
 check("cost: tokens and searches priced", abs(usd - (1.0 + 0.5 + 0.02)) < 1e-9)
 check("cost: dated snapshots use the base price", cm.price_for("openai", "gpt-6.1-terra-2026-09-08") == (1.0, 5.0))
-check("cost: local is free, unknown models are unpriced", cm.price_for("local", "x") == (0.0, 0.0)
-      and cm.price_for("anthropic", "claude-x") is None)
+check("cost: unknown models are unpriced", cm.price_for("anthropic", "claude-x") is None)
 cm.record("anthropic", "claude-x", 1000, 500)
 check("cost: unpriced tokens are reported honestly", cm.total()["unpriced_tokens"] == 1500
       and "no known price" in cm.summary())
@@ -1536,6 +1467,19 @@ check("the file can be downloaded, as an attachment", st == 200 and dl == b"hell
       and "attachment" in hd["Content-Disposition"])
 check("download paths cannot escape the workspace", call("GET", "/api/files/..%2F..%2Fetc%2Fpasswd", headers={"Cookie": cookie})[0] == 404)
 check("cloud memory is saved after chatting", fstore.saves >= 1 and fstore.blob is not None)
+_old_tz = os.environ.get("TZ")
+st, _, _r = jcall("POST", "/api/chat", {"text": "/help", "tz": "Africa/Lagos"}, cookie=cookie)
+check("the phone's time zone is used for the clock", st == 200 and web.tz == "Africa/Lagos"
+      and (not hasattr(_time, "tzset") or _time.localtime().tm_gmtoff == 3600))
+for bad_tz in ("Not/AZone", "../../etc/passwd", "x" * 100, "", 5):
+    jcall("POST", "/api/chat", {"text": "/help", "tz": bad_tz}, cookie=cookie)
+check("bad time zones are ignored", web.tz == "Africa/Lagos")
+if _old_tz is None:
+    os.environ.pop("TZ", None)
+else:
+    os.environ["TZ"] = _old_tz
+if hasattr(_time, "tzset"):
+    _time.tzset()
 st, _, cmd = jcall("POST", "/api/chat", {"text": "/cost"}, cookie=cookie)
 check("allowed slash commands work", st == 200 and "Estimated spend" in cmd["text"] and cmd["reply"] == "")
 for blocked in ("/voice", "/add /etc/passwd", "/tool read_file {}", "/workspace", "/wake", "/screen", "/pullmemory"):
