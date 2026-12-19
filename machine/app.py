@@ -35,6 +35,7 @@ Commands
   /settle                check your open bets against real results (asks you before settling anything)
   /reminders             pending reminders and timers (just say: remind me at 5 pm to ...)
   /briefing              morning briefing: reminders, bets, weather, today's fixtures
+  /briefing at 07:30     the phone app sends it as a notification every day at that time (/briefing off stops it)
   /screen [question]     I look at your screen (it is sent to the AI service)
   /name <persona> <name> give a personality a human name (or just say: "Guardian, your name is Saint Michael")
                          /name guardian clear removes it; /names lists them
@@ -346,6 +347,31 @@ class App:
         self.out(rep["verdict"])
         for b in self.memory.list_bets("open", 10):
             self.out(f"  open #{b['id']}  {b['match']} - {b['selection']} @ {b['odds']}  stake {b['stake']}")
+
+    def _briefing_command(self, rest: str) -> None:
+        rest = rest.strip().lower()
+        if not rest:
+            self.converse("Good morning. Give me my briefing.")
+            return
+        if rest in ("off", "stop", "clear"):
+            self.memory.kv_set("briefing:time", "")
+            self.out("The daily briefing is off.")
+            return
+        m = re.fullmatch(r"(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", rest)
+        if not m:
+            at = self.memory.kv_get("briefing:time")
+            self.out(f"Daily briefing: {at or 'off'}. Set it with /briefing at 07:30, stop it with /briefing off, "
+                     "or just /briefing to hear it now.")
+            return
+        hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+        if ampm:
+            hour = hour % 12 + (12 if ampm == "pm" else 0)
+        if hour > 23 or minute > 59:
+            self.out("That is not a time. Try /briefing at 07:30")
+            return
+        self.memory.kv_set("briefing:time", f"{hour:02d}:{minute:02d}")
+        self.out(f"Done. The phone app will send your briefing every day at {hour:02d}:{minute:02d}, in the time zone "
+                 "your phone reports. It needs notifications switched on in the phone app (Settings).")
 
     def _limits_command(self, rest: str) -> None:
         limits = self.tools.limits
@@ -709,7 +735,7 @@ class App:
         elif cmd == "names":
             self._names_command()
         elif cmd == "briefing":
-            self.converse("Good morning. Give me my briefing.")
+            self._briefing_command(rest)
         elif cmd == "screen":
             self.converse("Look at my screen. " + rest)
         elif cmd == "add":

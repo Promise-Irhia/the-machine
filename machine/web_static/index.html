@@ -52,6 +52,12 @@
   <label class="row">Voice for <strong id="voiceFor">this personality</strong>
     <select id="voicePick"></select></label>
   <label class="row">Speech speed <input id="optRate" type="range" min="0.7" max="1.4" step="0.05"></label>
+  <div class="row"><span>Notifications</span><span id="pushState" class="hint">checking ...</span></div>
+  <div class="row buttons">
+    <button id="pushToggle" type="button" hidden>Turn on</button>
+    <button id="pushTest" type="button" hidden>Send test</button>
+  </div>
+  <p class="hint">Notifications deliver reminders and your morning briefing (set with /briefing at 07:30) even when the app is closed.</p>
   <p class="hint">Voices come from your phone (Android: Settings, System, Languages, Text-to-speech). Pick a female
   voice for most personalities and a male one for Guardian.</p>
   <div class="row buttons">

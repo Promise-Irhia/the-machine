@@ -89,6 +89,21 @@ restart the app, then type:
 The phone app picks that memory up the next time it starts. In the other direction, `/pullmemory` brings the
 phone's memory to the PC on the next restart. Use one at a time: whichever side saved last wins.
 
+## Notifications (reminders and the morning briefing with the app closed)
+
+1. Open the app on your phone, then Settings, then **Notifications**, then **Turn on**. Allow notifications when Chrome asks.
+2. Press **Send test**, close the app and look at your notifications. Installing the page with "Add to Home screen" makes
+   this more reliable.
+3. Say `/briefing at 07:30` (any time you like) for a daily briefing. `/briefing off` stops it. It uses the time zone your
+   phone reports.
+
+The reminder text never goes through Google: the push is an empty wake-up signal, and the app fetches the text from your own
+server.
+
+**Keep the server awake.** The free Render service sleeps after 15 minutes without visits, and a sleeping service cannot send
+anything. Make a free monitor at uptimerobot.com that opens `https://YOUR-APP.onrender.com/healthz` every 10 minutes
+(13 is fine, anything under 15). Without it, notifications arrive late, as soon as the service wakes up.
+
 ## Telegram (optional): chat from Telegram, and reminders that arrive with the page closed
 
 1. In Telegram, open **@BotFather**, send `/newbot`, pick a name, and copy the **token** it gives you.

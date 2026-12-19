@@ -2104,12 +2104,12 @@ sent.clear()
 mem_t.add_reminder(_t9.time() - 5, "stretch")
 web_t.collect_due()
 check("a due reminder is pushed to Telegram", any("Reminder: stretch" in m[1]["text"] for m in msgs_sent()))
-check("and is still delivered to the open page, once", web_t.poll() == {"reminders": ["stretch"]} and web_t.poll() == {"reminders": []})
+check("and is still delivered to the open page, once", web_t.poll() == {"reminders": ["stretch"], "messages": []} and web_t.poll() == {"reminders": [], "messages": []})
 web_t.notifiers.append(lambda t: (_ for _ in ()).throw(RuntimeError("telegram down")))
 mem_t.add_reminder(_t9.time() - 5, "call mum")
 with contextlib.redirect_stdout(_io9.StringIO()):
     web_t.collect_due()
-check("a Telegram outage never loses the on-page reminder", web_t.poll() == {"reminders": ["call mum"]})
+check("a Telegram outage never loses the on-page reminder", web_t.poll()["reminders"] == ["call mum"])
 err_text = ""
 try:
     TG.TelegramBot(TOKEN, "1", ps, hs, http=lambda *a: (_ for _ in ()).throw(OSError(f"cannot reach {TOKEN}"))).api("getMe")
@@ -2119,6 +2119,155 @@ check("errors never contain the token", err_text and TOKEN not in err_text)
 check("Render passes the Telegram settings through", "TELEGRAM_BOT_TOKEN" in (Path(__file__).resolve().parent.parent / "render.yaml").read_text(encoding="utf-8")
       and "TELEGRAM_CHAT_ID" in (Path(__file__).resolve().parent.parent / "render.yaml").read_text(encoding="utf-8"))
 
+
+
+print("v0.9.2: web push and the daily briefing")
+from machine import push as PU
+from cryptography.hazmat.primitives import hashes as _h
+from cryptography.hazmat.primitives.asymmetric import ec as _ec
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+mem_p = Memory(Path(tempfile.mkdtemp()) / "p.db")
+v1 = PU.Vapid(mem_p, "mailto:me@example.com")
+v2 = PU.Vapid(mem_p, "mailto:me@example.com")
+check("the signing key is made once and kept", v1.public == v2.public and len(PU.b64u_decode(v1.public)) == 65
+      and PU.b64u_decode(v1.public)[0] == 4)
+hdr = v1.header("https://fcm.googleapis.com/fcm/send/abc", now=1_800_000_000)
+tok_p = hdr.split("t=")[1].split(",")[0]
+h_b, c_b, sig_b = tok_p.split(".")
+claims = json.loads(PU.b64u_decode(c_b))
+sig_raw = PU.b64u_decode(sig_b)
+pub_key = _ec.EllipticCurvePublicKey.from_encoded_point(_ec.SECP256R1(), PU.b64u_decode(v1.public))
+try:
+    pub_key.verify(encode_dss_signature(int.from_bytes(sig_raw[:32], "big"), int.from_bytes(sig_raw[32:], "big")),
+                   (h_b + "." + c_b).encode(), _ec.ECDSA(_h.SHA256()))
+    sig_ok = True
+except Exception:
+    sig_ok = False
+check("the VAPID signature verifies, names the push service and expires within a day",
+      sig_ok and len(sig_raw) == 64 and claims["aud"] == "https://fcm.googleapis.com" and claims["sub"] == "mailto:me@example.com"
+      and claims["exp"] - 1_800_000_000 <= 24 * 3600 and hdr.endswith("k=" + v1.public))
+check("only real push services are accepted", PU.endpoint_ok("https://fcm.googleapis.com/fcm/send/x")
+      and PU.endpoint_ok("https://updates.push.services.mozilla.com/wpush/v2/x")
+      and PU.endpoint_ok("https://wns2-par02p.notify.windows.com/x")
+      and not any(PU.endpoint_ok(u) for u in ("http://fcm.googleapis.com/x", "https://evil.example.com/x",
+                                              "https://fcm.googleapis.com.evil.com/x", "https://127.0.0.1/x",
+                                              "https://user@fcm.googleapis.com/x", "file:///etc/passwd", None, 5)))
+pushed = []
+status_for = {"https://fcm.googleapis.com/fcm/send/gone": 410, "https://fcm.googleapis.com/fcm/send/ok": 201}
+
+
+def fake_push_http(url, headers):
+    pushed.append((url, headers))
+    if url.endswith("offline"):
+        raise OSError("no network")
+    return status_for.get(url, 201)
+
+
+ps_ = PU.PushService(mem_p, v1, http=fake_push_http, clock=lambda: 1_800_000_000)
+ps_.subscribe({"endpoint": "https://fcm.googleapis.com/fcm/send/ok"})
+ps_.subscribe({"endpoint": "https://fcm.googleapis.com/fcm/send/gone"})
+ps_.subscribe({"endpoint": "https://fcm.googleapis.com/fcm/send/ok"})
+check("a device is stored once", len(ps_.devices()) == 2)
+try:
+    ps_.subscribe({"endpoint": "https://evil.example.com/x"})
+    check("a bad address is refused", False)
+except ValueError:
+    check("a bad address is refused", True)
+n_reach = ps_.notify("Stretch now", "Reminder")
+check("every device is woken with an empty, signed push; a removed phone is forgotten",
+      n_reach == 1 and len(pushed) == 2 and all(h["Content-Length"] == "0" and h["Authorization"].startswith("vapid t=")
+                                                  and h["Urgency"] == "high" for _, h in pushed)
+      and [d["endpoint"] for d in ps_.devices()] == ["https://fcm.googleapis.com/fcm/send/ok"])
+check("the text waits for the service worker to fetch it, once",
+      ps_.take_queue() == [{"title": "Reminder", "body": "Stretch now"}] and ps_.take_queue() == [])
+ps_.subscribe({"endpoint": "https://fcm.googleapis.com/fcm/send/offline"})
+ps_.notify("x")
+check("a phone that is offline is kept for next time", len(ps_.devices()) == 2)
+for i in range(8):
+    ps_.subscribe({"endpoint": f"https://fcm.googleapis.com/fcm/send/d{i}"})
+check("only five devices are kept", len(ps_.devices()) == 5)
+check("unsubscribe removes a device", ps_.unsubscribe("https://fcm.googleapis.com/fcm/send/d7") and len(ps_.devices()) == 4)
+
+fake_pu = StreamingFake([text("Good morning. You have 1 reminder and no open bets."),
+                         text("Good morning again.")])
+mem_u = Memory(Path(tempfile.mkdtemp()) / "u.db")
+tb_u = ToolBox(mem_u, Path(tempfile.mkdtemp()) / "ws")
+brain_u = Brain(cfg, mem_u, tb_u, client=fake_pu)
+app_u = App(cfg, mem_u, tb_u, brain_u, None, None, out=lambda *_: None, read=lambda p: "")
+clk_u = [_t9.mktime((2026, 12, 19, 7, 31, 0, 0, 0, -1))]
+web_u = W.WebApp(app_u, "correct-horse-battery", None, clock=lambda: clk_u[0], secure_cookie=False)
+pushed_u = []
+with contextlib.redirect_stdout(_io9.StringIO()):
+    W.setup_push(web_u, http=lambda url, headers: pushed_u.append(url) or 201)
+check("push is set up and reminders are wired to it", web_u.push is not None and len(web_u.notifiers) == 1)
+web_u.push.subscribe({"endpoint": "https://fcm.googleapis.com/fcm/send/phone"})
+check("no briefing unless a time is set", not web_u.briefing_due())
+lo_b, io_b = [], iter(["/briefing at 07:30", "/briefing at 7:30 pm", "/briefing banana", "/briefing at 25:00", "/briefing", "/briefing at 7:30", "/quit"])
+App(cfg, mem_u, tb_u, None, FakeSpeaker(), None, out=lo_b.append, read=lambda p: next(io_b)).run()
+jb = "\n".join(lo_b)
+check("/briefing at sets the time; bad times are refused", "07:30" in jb and "19:30" in jb and "not a time" in jb
+      and mem_u.kv_get("briefing:time") == "07:30" and "Daily briefing:" in jb)
+check("the briefing is due a minute after the chosen time", web_u.briefing_due())
+clk_u[0] = _t9.mktime((2026, 12, 19, 5, 0, 0, 0, 0, -1))
+check("not before the time", not web_u.briefing_due())
+clk_u[0] = _t9.mktime((2026, 12, 19, 13, 0, 0, 0, 0, -1))
+check("and not hours later", not web_u.briefing_due())
+clk_u[0] = _t9.mktime((2026, 12, 19, 7, 31, 0, 0, 0, -1))
+with contextlib.redirect_stdout(_io9.StringIO()):
+    web_u.send_briefing()
+check("the briefing is sent as a notification and kept for the page",
+      pushed_u and web_u.push.queue and web_u.push.queue[0]["title"] == "Good morning"
+      and "1 reminder" in web_u.push.queue[0]["body"]
+      and web_u.poll()["messages"] == ["Good morning. You have 1 reminder and no open bets."] and web_u.poll()["messages"] == [])
+check("it is sent only once a day", not web_u.briefing_due())
+clk_u[0] += 86400
+check("and again the next day", web_u.briefing_due())
+
+srv_u = W.make_server(web_u, "127.0.0.1", 0)
+port_u = srv_u.server_address[1]
+_th.Thread(target=srv_u.serve_forever, daemon=True).start()
+
+
+def ucall(method, path, body=None, cookie=""):
+    conn = http.client.HTTPConnection("127.0.0.1", port_u, timeout=10)
+    h = {"X-Machine": "1", "Content-Type": "application/json"}
+    if cookie:
+        h["Cookie"] = cookie
+    conn.request(method, path, body=json.dumps(body) if body is not None else None, headers=h)
+    r = conn.getresponse()
+    data = r.read()
+    out = (r.status, dict(r.getheaders()), json.loads(data) if data else {})
+    conn.close()
+    return out
+
+
+check("push endpoints need a login", all(ucall("GET", "/api/push/key")[0] == 401 for _ in (0,))
+      and ucall("GET", "/api/notifications")[0] == 401 and ucall("POST", "/api/push/subscribe", {})[0] == 401
+      and ucall("POST", "/api/push/test", {})[0] == 401)
+_, hdu, _ = ucall("POST", "/api/login", {"password": "correct-horse-battery"})
+cookie_u = hdu["Set-Cookie"].split(";")[0]
+st_, _, kinfo = ucall("GET", "/api/push/key", cookie=cookie_u)
+check("the page gets the public key (never the private one)", st_ == 200 and kinfo["key"] == web_u.push.vapid.public
+      and kinfo["enabled"] is True and "private" not in json.dumps(kinfo))
+check("subscribing with a bad address is refused", ucall("POST", "/api/push/subscribe",
+      {"subscription": {"endpoint": "https://evil.example.com/x"}}, cookie=cookie_u)[0] == 400
+      and ucall("POST", "/api/push/subscribe", {"subscription": "x"}, cookie=cookie_u)[0] == 400)
+check("subscribing works", ucall("POST", "/api/push/subscribe",
+      {"subscription": {"endpoint": "https://fcm.googleapis.com/fcm/send/phone2"}}, cookie=cookie_u)[0] == 200
+      and len(web_u.push.devices()) == 2)
+st_, _, tres = ucall("POST", "/api/push/test", {}, cookie=cookie_u)
+check("the test button reaches the devices", st_ == 200 and tres["reached"] == 2)
+st_, _, items_ = ucall("GET", "/api/notifications", cookie=cookie_u)
+check("the service worker collects the text once", items_["items"][-1]["title"] == "Test"
+      and ucall("GET", "/api/notifications", cookie=cookie_u)[2]["items"] == [])
+check("unsubscribing works", ucall("POST", "/api/push/unsubscribe",
+      {"endpoint": "https://fcm.googleapis.com/fcm/send/phone2"}, cookie=cookie_u)[2]["ok"] is True)
+sw_text = (W.STATIC / "sw.js").read_text(encoding="utf-8")
+check("the service worker shows the notification, skips it when you are looking, and opens the app on tap",
+      '"push"' in sw_text and "/api/notifications" in sw_text and "visibilityState" in sw_text
+      and "notificationclick" in sw_text and "openWindow" in sw_text)
+check("requirements ask for the cryptography package", "cryptography" in
+      (Path(__file__).resolve().parent.parent / "requirements-web.txt").read_text(encoding="utf-8"))
 
 for name, mod in prev_modules.items():
     sys.modules.pop(name, None) if mod is None else sys.modules.__setitem__(name, mod)

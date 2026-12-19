@@ -1,4 +1,4 @@
-# THE MACHINE  (v0.9)
+# THE MACHINE  (v0.9.2)
 
 A personal AI that runs from your laptop but thinks through the Anthropic API, so it needs almost no RAM.
 
@@ -21,7 +21,9 @@ A personal AI that runs from your laptop but thinks through the Anthropic API, s
 - **Bet slip photo**: tap the 🎫 button on the phone, take a photo, check what was read, confirm, and it is logged.
 - **`/settle`**: checks your open bets against real results (web search) and asks before settling anything.
 - **Memory manager** on the phone: Settings, Memory. Add, edit or forget what it knows about you.
-- **Telegram**: talk to it from the Telegram app and get reminders there with the page closed. See PHONE-SETUP.md.
+- **Phone notifications (web push)**: reminders and your morning briefing arrive as real notifications with the app
+  closed. Settings, Notifications, Turn on. `/briefing at 07:30` sets the daily briefing; `/briefing off` stops it.
+- **Telegram** (optional, off unless you set a token): chat from the Telegram app. See PHONE-SETUP.md.
 
 ## New in v0.8: the phone app, and names by speech
 

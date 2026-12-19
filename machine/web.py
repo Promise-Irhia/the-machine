@@ -114,6 +114,7 @@ class WebApp:
         self.notifiers: list = []            # called with each due reminder's text (Telegram)
         self.bot = None                      # the Telegram bot, when configured
         self._due: list[str] = []            # reminders waiting for the open page to show them
+        self.push = None                     # PushService (phone notifications), when available
         self._pusher_started = False
         # things that act on the server itself are switched off: the phone must never open or read the server
         app.tools.confirm = lambda prompt: False
@@ -261,6 +262,7 @@ class WebApp:
             self.syncer.touch()
         for r in due:
             self._due.append(r["text"])
+            del self._due[:-50]
             for notify in self.notifiers:
                 try:
                     notify(r["text"])
@@ -270,7 +272,63 @@ class WebApp:
     def poll(self) -> dict:
         self.collect_due()
         out, self._due = self._due, []
-        return {"reminders": out}
+        return {"reminders": out, "messages": self.take_inbox()}
+
+    # ---- morning briefing (sent as a notification at the time you chose) -----------------------
+    INBOX = "inbox"
+
+    def take_inbox(self) -> list[str]:
+        with self.lock:
+            raw = self.app.memory.kv_get(self.INBOX)
+            if not raw:
+                return []
+            self.app.memory.kv_set(self.INBOX, "")
+        try:
+            return [str(m) for m in json.loads(raw)][-5:]
+        except ValueError:
+            return []
+
+    def _inbox_add(self, text: str) -> None:
+        with self.lock:
+            try:
+                items = json.loads(self.app.memory.kv_get(self.INBOX) or "[]")
+            except ValueError:
+                items = []
+            self.app.memory.kv_set(self.INBOX, json.dumps((items + [text])[-5:]))
+
+    def briefing_due(self, now: float | None = None) -> bool:
+        """True once a day, within four hours after the chosen time (not hours later)."""
+        mem = self.app.memory
+        at = mem.kv_get("briefing:time")
+        if not at or not re.fullmatch(r"\d{2}:\d{2}", at):
+            return False
+        t = time.localtime(now or self.clock())
+        today = time.strftime("%Y-%m-%d", t)
+        if mem.kv_get("briefing:last") == today:
+            return False
+        minutes = t.tm_hour * 60 + t.tm_min
+        want = int(at[:2]) * 60 + int(at[3:])
+        return want <= minutes < want + 240
+
+    def send_briefing(self) -> None:
+        mem = self.app.memory
+        mem.kv_set("briefing:last", time.strftime("%Y-%m-%d", time.localtime(self.clock())))
+        result = self.chat("Good morning. Give me my briefing. Keep it under 120 words.")
+        text = result["reply"] or result["text"]
+        if not text:
+            return
+        self._inbox_add(text)
+        if self.syncer is not None:
+            self.syncer.touch()
+        first = " ".join(text.split())
+        if self.push is not None:
+            self.push.notify(first[:240], "Good morning")
+        for notify in self.notifiers:
+            if getattr(notify, "__self__", None) is not self.push:      # the phone push was sent above
+                try:
+                    notify(first[:300])
+                except Exception as exc:
+                    print(f"Briefing push failed: {type(exc).__name__}")
 
     def start_reminder_pusher(self, every: float = 15.0) -> None:
         """With Telegram on, reminders are sent when due even if no page is open."""
@@ -283,6 +341,8 @@ class WebApp:
                 time.sleep(every)
                 try:
                     self.collect_due()
+                    if self.briefing_due():
+                        self.send_briefing()
                 except Exception as exc:
                     print(f"Reminder check failed: {type(exc).__name__}")
         threading.Thread(target=loop, daemon=True, name="reminder-push").start()
@@ -449,6 +509,18 @@ def make_handler(web: WebApp):
                 if not self._need_auth():
                     return
                 return self._json(200, {"facts": web.memory_list()})
+            if path == "/api/push/key":
+                if not self._need_auth():
+                    return
+                if web.push is None:
+                    return self._json(200, {"enabled": False})
+                return self._json(200, {"enabled": True, "key": web.push.vapid.public,
+                                        "devices": len(web.push.devices())})
+            if path == "/api/notifications":      # the service worker asks what to show after a push
+                if not self._need_auth():
+                    return
+                items = web.push.take_queue() if web.push is not None else []
+                return self._json(200, {"items": items})
             if path.startswith("/api/files/"):
                 if not self._need_auth():
                     return
@@ -508,6 +580,26 @@ def make_handler(web: WebApp):
                     return self._json(400, {"error": str(exc)})
             if path == "/api/chat/stream":
                 return self._chat_stream()
+            if path in ("/api/push/subscribe", "/api/push/unsubscribe", "/api/push/test"):
+                if web.push is None:
+                    return self._json(404, {"error": "Notifications are not available on this server."})
+                raw = self._body(5000)
+                try:
+                    body = json.loads(raw or b"{}")
+                    if path == "/api/push/subscribe":
+                        web.push.subscribe(body.get("subscription"))
+                        if web.syncer is not None:
+                            web.syncer.touch()
+                        return self._json(200, {"ok": True})
+                    if path == "/api/push/unsubscribe":
+                        ok = web.push.unsubscribe(body.get("endpoint"))
+                        if web.syncer is not None:
+                            web.syncer.touch()
+                        return self._json(200, {"ok": ok})
+                    reached = web.push.notify("This is a test. If you can read it, notifications work.", "Test")
+                    return self._json(200, {"ok": True, "reached": reached})
+                except (ValueError, AttributeError) as exc:
+                    return self._json(400, {"error": str(exc) if isinstance(exc, ValueError) else "bad request"})
             if path == "/api/memory":
                 raw = self._body(5000)
                 try:
@@ -566,8 +658,23 @@ def build_web(cfg_loader=None):
         syncer.start_background()
     secure = os.environ.get("MACHINE_WEB_INSECURE", "").strip() != "1"
     web = WebApp(app, password, syncer, secure_cookie=secure)
+    setup_push(web)
     setup_telegram(web, password)
+    web.start_reminder_pusher()
     return web, syncer
+
+
+def setup_push(web: WebApp, http=None) -> None:
+    """Phone notifications. Needs the 'cryptography' package; without it the app still works, just without them."""
+    try:
+        from .push import PushService, Vapid
+        subject = os.environ.get("MACHINE_PUSH_CONTACT", "").strip() or "mailto:admin@example.com"
+        web.push = PushService(web.app.memory, Vapid(web.app.memory, subject), http=http, clock=web.clock)
+    except ImportError:
+        print("Notifications are off: install the 'cryptography' package (pip install -r requirements-web.txt).")
+        return
+    web.notifiers.append(web.push.notify_reminder)
+    print("Phone notifications are available.")
 
 
 def setup_telegram(web: WebApp, password: str, env=None, http=None) -> None:

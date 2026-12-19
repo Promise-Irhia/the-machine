@@ -363,7 +363,7 @@ function fillVoicePicker() {
 function syncButtons() { $("#speakBtn").classList.toggle("on", prefs.speak); }
 $("#menuBtn").addEventListener("click", () => {
   $("#optSpeak").checked = prefs.speak; $("#optConvo").checked = prefs.convo; $("#optRate").value = prefs.rate;
-  fillVoicePicker(); $("#settings").showModal();
+  fillVoicePicker(); $("#settings").showModal(); pushInit();
 });
 $("#closeSettings").addEventListener("click", () => $("#settings").close());
 $("#speakBtn").addEventListener("click", () => { prefs.speak = !prefs.speak; store.set("speak", prefs.speak); syncButtons();
@@ -385,8 +385,8 @@ async function pollReminders() {
     data.reminders.forEach((t) => {
       addMsg("sys", "⏰ Reminder: " + t);
       speak("Reminder. " + t, state.persona, true);
-      if (window.Notification && Notification.permission === "granted") new Notification("Reminder", { body: t });
     });
+    (data.messages || []).forEach((t) => addMsg("ai", t, { tag: personaLabel(state.persona) }));
   } catch (e) { /* offline or asleep */ }
 }
 setInterval(pollReminders, 20000);
@@ -394,7 +394,54 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) poll
 
 syncButtons();
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
-if (window.Notification && Notification.permission === "default") {
-  document.addEventListener("click", () => Notification.requestPermission(), { once: true });
+
+// ---------------------------------------------------------------- phone notifications (web push)
+const push = { reg: null, key: null, on: false };
+function b64uToBytes(s) {
+  const pad = "=".repeat((4 - (s.length % 4)) % 4);
+  const raw = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
 }
+async function pushInit() {
+  const st = $("#pushState"), tog = $("#pushToggle"), test = $("#pushTest");
+  tog.hidden = test.hidden = true;
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !window.Notification) {
+    st.textContent = "not supported by this browser"; return;
+  }
+  try {
+    const r = await api("/api/push/key");
+    const info = r.ok ? await r.json() : { enabled: false };
+    if (!info.enabled) { st.textContent = "not available on this server"; return; }
+    push.key = info.key;
+    push.reg = await navigator.serviceWorker.ready;
+    const sub = await push.reg.pushManager.getSubscription();
+    push.on = !!sub && Notification.permission === "granted";
+    st.textContent = Notification.permission === "denied" ? "blocked in Chrome settings" : (push.on ? "on" : "off");
+    tog.hidden = Notification.permission === "denied";
+    tog.textContent = push.on ? "Turn off" : "Turn on";
+    test.hidden = !push.on;
+  } catch (e) { st.textContent = "could not check"; }
+}
+async function pushToggle() {
+  const st = $("#pushState");
+  try {
+    if (push.on) {
+      const sub = await push.reg.pushManager.getSubscription();
+      if (sub) { await api("/api/push/unsubscribe", { method: "POST", json: { endpoint: sub.endpoint } }); await sub.unsubscribe(); }
+    } else {
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") { st.textContent = "permission was not given"; return; }
+      const sub = await push.reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(push.key) });
+      const r = await api("/api/push/subscribe", { method: "POST", json: { subscription: sub.toJSON() } });
+      if (!r.ok) { const d = await r.json().catch(() => ({})); st.textContent = d.error || "could not turn on"; await sub.unsubscribe(); return; }
+    }
+  } catch (e) { st.textContent = "could not change this (" + (e.name || "error") + ")"; return; }
+  pushInit();
+}
+$("#pushToggle").addEventListener("click", pushToggle);
+$("#pushTest").addEventListener("click", async () => {
+  const r = await api("/api/push/test", { method: "POST", json: {} });
+  const d = await r.json().catch(() => ({}));
+  $("#pushState").textContent = r.ok ? (d.reached ? "test sent: close the app and look at your notifications" : "no device reached") : (d.error || "failed");
+});
 boot();
