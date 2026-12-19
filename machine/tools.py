@@ -5,6 +5,7 @@ import ast
 import json
 import math
 import operator
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -106,7 +107,7 @@ class ToolBox:
             "bet_log": self.bet_log, "bet_settle": self.bet_settle, "bet_list": self.bet_list,
             "bet_report": self.bet_report, "bet_delete": self.bet_delete,
             "bet_limits": self.bet_limits, "read_bet_slip": self.read_bet_slip, "bets_to_check": self.bets_to_check,
-            "set_reminder": self.set_reminder, "list_reminders": self.list_reminders,
+            "set_briefing": self.set_briefing, "set_reminder": self.set_reminder, "list_reminders": self.list_reminders,
             "cancel_reminder": self.cancel_reminder, "briefing_data": self.briefing_data,
             "look_at_screen": self.look_at_screen, "open_target": self.open_target,
         }
@@ -354,6 +355,27 @@ class ToolBox:
     def bet_delete(self, id: int) -> dict:
         return {"deleted": self.memory.delete_bet(id)}
 
+    # ---- daily briefing time -------------------------------------------------------------------
+    def set_briefing(self, time_of_day: str = "", off: bool = False) -> dict:
+        """Set (or stop) the daily briefing the phone app sends as a notification."""
+        if off:
+            self.memory.kv_set("briefing:time", "")
+            return {"daily_briefing": "off"}
+        m = re.fullmatch(r"(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", (time_of_day or "").strip().lower())
+        if not m:
+            current = self.memory.kv_get("briefing:time")
+            return {"daily_briefing": current or "off",
+                    "note": "Give a time such as 07:30 or 7:30 pm, or off=true to stop it."}
+        hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+        if ampm:
+            hour = hour % 12 + (12 if ampm == "pm" else 0)
+        if hour > 23 or minute > 59:
+            return {"error": "That is not a time of day."}
+        at = f"{hour:02d}:{minute:02d}"
+        self.memory.kv_set("briefing:time", at)
+        return {"daily_briefing": at, "note": "The phone app sends it every day at this time, in the time zone the "
+                "phone reports. It needs notifications switched on in the phone app's Settings."}
+
     # ---- reminders ---------------------------------------------------------------------------
     def set_reminder(self, text: str, minutes: float | None = None, at: str = "") -> dict:
         due = actions.parse_when(minutes, at, self.clock())
@@ -524,6 +546,9 @@ class ToolBox:
                   "minutes (from now) or at (24h time such as 17:30, or 2026-12-25 09:00 local time). Use the "
                   "now tool first if you need to work out the time.",
                   {"text": {"type": "string"}, "minutes": num, "at": {"type": "string"}}, ["text"]),
+            _tool("set_briefing", "Set or stop the daily morning briefing that the phone app sends as a "
+                  "notification. time_of_day like 07:30 or 7:30 pm; off=true to stop. With neither, it reports the "
+                  "current setting.", {"time_of_day": {"type": "string"}, "off": {"type": "boolean"}}),
             _tool("list_reminders", "List pending reminders.", {}),
             _tool("cancel_reminder", "Cancel a pending reminder by id.", {"id": {"type": "integer"}}, ["id"]),
             _tool("briefing_data", "Facts for a morning briefing: date, reminders, open and recently settled "

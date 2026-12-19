@@ -48,6 +48,8 @@ TOOLS_NOTE = (
     "or the ROI is negative. Never encourage chasing losses or raising stakes. "
     "REMINDERS: for 'remind me' or 'set a timer', call set_reminder (use the now tool for clock times) and "
     "confirm the exact time you set. "
+    "BRIEFING TIME: when the user asks for a daily or morning briefing at some time, or to stop it, call set_briefing and "
+    "confirm the time. "
     "BRIEFING: when the user says good morning or asks for a briefing, call briefing_data, then (if search is "
     "available) look up the weather for their city (ask once, then remember it) and today's main football "
     "fixtures in the leagues they follow. Lead with reminders and open bets, then keep it short and speakable. "

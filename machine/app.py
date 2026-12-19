@@ -354,24 +354,18 @@ class App:
             self.converse("Good morning. Give me my briefing.")
             return
         if rest in ("off", "stop", "clear"):
-            self.memory.kv_set("briefing:time", "")
+            self.tools.set_briefing(off=True)
             self.out("The daily briefing is off.")
             return
-        m = re.fullmatch(r"(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", rest)
-        if not m:
-            at = self.memory.kv_get("briefing:time")
-            self.out(f"Daily briefing: {at or 'off'}. Set it with /briefing at 07:30, stop it with /briefing off, "
-                     "or just /briefing to hear it now.")
-            return
-        hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), m.group(3)
-        if ampm:
-            hour = hour % 12 + (12 if ampm == "pm" else 0)
-        if hour > 23 or minute > 59:
+        result = self.tools.set_briefing(rest)
+        if "error" in result:
             self.out("That is not a time. Try /briefing at 07:30")
-            return
-        self.memory.kv_set("briefing:time", f"{hour:02d}:{minute:02d}")
-        self.out(f"Done. The phone app will send your briefing every day at {hour:02d}:{minute:02d}, in the time zone "
-                 "your phone reports. It needs notifications switched on in the phone app (Settings).")
+        elif "note" in result and "Give a time" in result["note"]:
+            self.out(f"Daily briefing: {result['daily_briefing']}. Set it with /briefing at 07:30, stop it with "
+                     "/briefing off, or just /briefing to hear it now.")
+        else:
+            self.out(f"Done. The phone app will send your briefing every day at {result['daily_briefing']}, in the "
+                     "time zone your phone reports. It needs notifications switched on in the phone app (Settings).")
 
     def _limits_command(self, rest: str) -> None:
         limits = self.tools.limits

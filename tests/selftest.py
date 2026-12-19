@@ -2269,6 +2269,23 @@ check("the service worker shows the notification, skips it when you are looking,
 check("requirements ask for the cryptography package", "cryptography" in
       (Path(__file__).resolve().parent.parent / "requirements-web.txt").read_text(encoding="utf-8"))
 
+
+print("v0.9.3: briefing time by speech")
+tb_s = ToolBox(Memory(Path(tempfile.mkdtemp()) / "s.db"), Path(tempfile.mkdtemp()) / "ws")
+check("a spoken time sets the briefing", json.loads(tb_s.run("set_briefing", {"time_of_day": "7:30 am"}))["daily_briefing"] == "07:30"
+      and tb_s.memory.kv_get("briefing:time") == "07:30")
+check("pm and noon/midnight convert", json.loads(tb_s.run("set_briefing", {"time_of_day": "6pm"}))["daily_briefing"] == "18:00"
+      and json.loads(tb_s.run("set_briefing", {"time_of_day": "12 am"}))["daily_briefing"] == "00:00"
+      and json.loads(tb_s.run("set_briefing", {"time_of_day": "12:15 pm"}))["daily_briefing"] == "12:15")
+check("nonsense is not stored", json.loads(tb_s.run("set_briefing", {"time_of_day": "whenever"}))["daily_briefing"] == "12:15"
+      and "error" in json.loads(tb_s.run("set_briefing", {"time_of_day": "25:00"}))
+      and tb_s.memory.kv_get("briefing:time") == "12:15")
+check("it can be stopped", json.loads(tb_s.run("set_briefing", {"off": True}))["daily_briefing"] == "off"
+      and tb_s.memory.kv_get("briefing:time") == "")
+check("the tool is offered to the AI and the personas know about it",
+      any(t["name"] == "set_briefing" for t in tb_s.schemas) and "set_briefing" in __import__("machine.personas", fromlist=["x"]).TOOLS_NOTE)
+check("limits still cannot be set by the AI", not any("limit" in t["name"] and t["name"] != "bet_limits" for t in tb_s.schemas))
+
 for name, mod in prev_modules.items():
     sys.modules.pop(name, None) if mod is None else sys.modules.__setitem__(name, mod)
 
