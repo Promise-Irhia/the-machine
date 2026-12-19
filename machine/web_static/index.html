@@ -37,6 +37,8 @@
   <form id="composer">
     <label class="icon attach" title="Add a photo or file">📎<input id="file" type="file" hidden
       accept=".pdf,.docx,.xlsx,.csv,.txt,.md,image/*"></label>
+    <label class="icon attach" title="Photo of a betting slip">🎫<input id="slip" type="file" hidden
+      accept="image/*" capture="environment"></label>
     <textarea id="text" rows="1" placeholder="Message" enterkeyhint="send" autocomplete="off"></textarea>
     <button id="micBtn" type="button" class="icon" aria-label="Talk" title="Talk">🎙️</button>
     <button id="sendBtn" type="submit" aria-label="Send">➤</button>
@@ -53,10 +55,21 @@
   <p class="hint">Voices come from your phone (Android: Settings, System, Languages, Text-to-speech). Pick a female
   voice for most personalities and a male one for Guardian.</p>
   <div class="row buttons">
+    <button id="memBtn" type="button">Memory</button>
     <button id="testVoice" type="button">Test voice</button>
     <button id="logout" type="button">Log out</button>
     <button id="closeSettings" type="button">Close</button>
   </div>
+</dialog>
+<dialog id="memory">
+  <h2>What I remember</h2>
+  <p class="hint">Facts I learned about you. Edit or forget any of them. Changes are saved at once.</p>
+  <div id="memList"></div>
+  <form id="memAddForm" class="row">
+    <input id="memNew" type="text" maxlength="600" placeholder="Add something to remember" autocomplete="off">
+    <button type="submit">Add</button>
+  </form>
+  <div class="row buttons"><button id="closeMemory" type="button">Close</button></div>
 </dialog>
 <script src="/app.js"></script>
 </body>

@@ -89,6 +89,23 @@ restart the app, then type:
 The phone app picks that memory up the next time it starts. In the other direction, `/pullmemory` brings the
 phone's memory to the PC on the next restart. Use one at a time: whichever side saved last wins.
 
+## Telegram (optional): chat from Telegram, and reminders that arrive with the page closed
+
+1. In Telegram, open **@BotFather**, send `/newbot`, pick a name, and copy the **token** it gives you.
+   The token is a secret like a password: never paste it in a chat or on GitHub.
+2. In Render, open your service, then **Environment**, and add `TELEGRAM_BOT_TOKEN` with that token. Save. Render redeploys.
+3. Open your new bot in Telegram and send it any message. It replies with a line like
+   `set TELEGRAM_CHAT_ID=123456789`. (It will not answer anyone until you do this.)
+4. In Render, add `TELEGRAM_CHAT_ID` with that number. Save. Render redeploys.
+5. Message the bot again. It answers like the phone app does. Send a photo of a betting slip or a PDF and it reads it.
+
+Only your own Telegram chat is answered. A stranger who finds the bot gets no reply at all.
+
+**Reminders need the server awake.** The free Render service sleeps after 15 minutes without visits, and a sleeping
+service cannot send anything. To keep it awake, make a free monitor at uptimerobot.com (or cron-job.org) that opens
+`https://YOUR-APP.onrender.com/healthz` every 10 minutes. One always-on free service uses about 744 of Render's 750
+free hours a month. Without that, a reminder is sent late, as soon as the service wakes up.
+
 ## Updating the phone app later
 
 When I send a new version, update your PC folder as usual, then:

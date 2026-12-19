@@ -174,7 +174,9 @@ class OpenAIAdapter:
         self.last_image_usage = None
         self.messages = _Messages(self)
 
-    def _create(self, model, max_tokens, system, messages, tools=None, **_ignored):
+    streams = True       # the brain may pass on_text=callback to receive the answer as it is written
+
+    def _create(self, model, max_tokens, system, messages, tools=None, on_text=None, **_ignored):
         kwargs = {"model": model, "instructions": system, "input": to_input(messages),
                   "max_output_tokens": max(int(max_tokens), MIN_OPENAI_OUTPUT_TOKENS)}
         if tools:
@@ -184,7 +186,23 @@ class OpenAIAdapter:
                 kwargs["max_tool_calls"] = max(1, int(self.max_searches))
         if self.reasoning:
             kwargs["reasoning"] = {"effort": self.reasoning}
-        return parse_response(self.client.responses.create(**kwargs))
+        if on_text is None:
+            return parse_response(self.client.responses.create(**kwargs))
+        final = None
+        for event in self.client.responses.create(stream=True, **kwargs):
+            kind = _get(event, "type") or ""
+            if kind == "response.output_text.delta":
+                delta = _get(event, "delta")
+                if delta:
+                    on_text(delta)
+            elif kind in ("response.completed", "response.incomplete"):
+                final = _get(event, "response")
+            elif kind in ("response.failed", "error"):
+                detail = _get(_get(event, "response"), "error") or _get(event, "message") or "the model failed"
+                raise RuntimeError(str(_get(detail, "message") or detail))
+        if final is None:
+            raise RuntimeError("the answer stream ended early")
+        return parse_response(final)
 
     def generate_image(self, model: str, prompt: str, size: str = "auto", quality: str = "auto") -> bytes:
         """Create one image with the Image API and return PNG bytes."""

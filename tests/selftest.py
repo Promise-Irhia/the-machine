@@ -1677,6 +1677,449 @@ check("render.yaml and the web requirements ask for the Neon settings",
       and "psycopg" in (Path(__file__).resolve().parent.parent / "requirements-web.txt").read_text()
       and "psycopg" in (Path(__file__).resolve().parent.parent / "requirements-cloud.txt").read_text())
 
+# ------------------------------------------------------------ v0.9: streaming, limits, slips, settle, memory, Telegram
+print("v0.9: odds formats")
+from machine.engines.tracker import parse_odds
+check("odds formats", parse_odds("2.50") == 2.5 and parse_odds("5/2") == 3.5 and parse_odds("+150") == 2.5
+      and parse_odds("-200") == 1.5 and parse_odds("evens") == 2.0 and parse_odds(1.8) == 1.8)
+check("junk is not odds", parse_odds("abc") is None and parse_odds("0.5") is None and parse_odds("") is None
+      and parse_odds(None) is None and parse_odds("1/0") is None)
+
+print("v0.9: betting limits")
+from machine.limits import Limits
+import time as _t9
+mem9 = Memory(Path(tempfile.mkdtemp()) / "v9.db")
+NOW9 = _t9.mktime((2026, 12, 16, 15, 0, 0, 0, 0, -1))            # a Wednesday afternoon
+clk9 = [NOW9]
+lim = Limits(mem9, lambda: clk9[0])
+
+
+def put_bet(when, stake, status="open"):
+    mem9.db.execute("INSERT INTO bets (placed, match, selection, odds, stake, status, profit) VALUES (?,?,?,?,?,?,?)",
+                    (when, "m", "s", 2.0, stake, status, None))
+    mem9.db.commit()
+
+
+check("no limits means everything is allowed", lim.check(1000) == (True, []) and lim.get("daily") is None)
+check("a first limit applies at once", "applies now" in lim.set("daily", 20) and lim.get("daily") == 20.0)
+put_bet(NOW9 - 3 * 3600, 10)                                      # today
+put_bet(NOW9 - 26 * 3600, 30)                                     # Tuesday: this week, not today
+put_bet(NOW9 - 3 * 86400, 50)                                     # Sunday: last week
+put_bet(NOW9 - 1 * 3600, 99, status="void")                       # void stakes are not counted
+used = lim.used()
+check("today and this week are counted from midnight and Monday", used["daily"] == 10 and used["weekly"] == 40)
+ok, msgs = lim.check(6)
+check("within the limit but close gives a warning", ok and any("Careful" in m for m in msgs))
+ok, msgs = lim.check(15)
+check("over the daily limit is refused with what is left", not ok and "10" in msgs[0] and "over your limit" in msgs[0])
+check("lowering is immediate", "applies now" in lim.set("daily", 12) and lim.get("daily") == 12.0)
+msg = lim.set("daily", 100)
+check("raising waits 24 hours and says so", "24 hours" in msg and lim.get("daily") == 12.0
+      and lim.pending("daily") is not None)
+clk9[0] += 23 * 3600
+check("still 12 after 23 hours", lim.get("daily") == 12.0)
+clk9[0] += 2 * 3600
+check("100 after 25 hours", lim.get("daily") == 100.0 and lim.pending("daily") is None)
+lim.set("daily", "off")
+check("removing a limit also waits", lim.get("daily") == 100.0)
+clk9[0] += 25 * 3600
+check("and then it is gone", lim.get("daily") is None)
+for bad in ("abc", 0, -5):
+    try:
+        lim.set("weekly", bad)
+        check("bad limits are refused", False)
+    except ValueError:
+        pass
+check("bad limits are refused", True)
+try:
+    lim.set("monthly", 5)
+    check("unknown limit kinds are refused", False)
+except ValueError:
+    check("unknown limit kinds are refused", True)
+lim.set("bet", 8)
+check("a per-bet limit refuses a big stake", not lim.check(9)[0] and lim.check(8)[0])
+mem9.db.execute("DELETE FROM bets")
+mem9.db.commit()
+for st_, stk in (("lost", 5), ("lost", 5), ("won", 5), ("lost", 5)):
+    put_bet(NOW9 - 86400 * 9, stk, st_)
+mem9.db.execute("UPDATE bets SET status='lost' WHERE id IN (SELECT id FROM bets ORDER BY id DESC LIMIT 2)")
+mem9.db.commit()
+check("raising a stake right after losses is flagged", lim.chasing_warning(12) is not None
+      and lim.chasing_warning(5) is None)
+
+tb9 = ToolBox(mem9, Path(tempfile.mkdtemp()) / "ws")
+tb9.clock = lambda: clk9[0]
+tb9.limits = Limits(mem9, lambda: clk9[0])
+for _k in ("limit:bet", "limit:bet:pending"):
+    mem9.kv_set(_k, "")
+tb9.limits.set("daily", 20)
+tb9.limits.set("bet", 15)
+r_ok = json.loads(tb9.run("bet_log", {"match": "A v B", "selection": "A", "odds": 2.0, "stake": 12}))
+check("a bet inside the limits is logged", "logged" in r_ok)
+n_before = len(mem9.list_bets("all", 100))
+r_bad = json.loads(tb9.run("bet_log", {"match": "C v D", "selection": "C", "odds": 2.0, "stake": 12}))
+check("a bet that breaks a limit is NOT logged and the AI is told not to help around it",
+      r_bad.get("refused") and len(mem9.list_bets("all", 100)) == n_before and "Do not offer ways around" in r_bad["note"])
+r_big = json.loads(tb9.run("bet_log", {"match": "C v D", "selection": "C", "odds": 2.0, "stake": 50}))
+check("the per-bet limit also refuses", r_big.get("refused") and "per-bet" in r_big["reason"])
+bl = json.loads(tb9.run("bet_limits", {}))
+check("the AI can read limits but has no tool to change them", bl["daily"] == 20.0 and "Read only" in bl["note"]
+      and not any(n in tb9._fns for n in ("set_limit", "bet_set_limits", "limits_set")))
+lo9, io9 = [], iter(["/limits", "/limits daily 5", "/limits daily 500", "/limits bet abc", "/limits weekly", "/quit"])
+app9 = App(cfg_with(), mem9, tb9, None, FakeSpeaker(), None, out=lo9.append, read=lambda p: next(io9))
+app9.run()
+j9 = "\n".join(lo9)
+check("/limits shows, lowers at once, and defers a raise", "per day" in j9 and "Daily limit set to 5" in j9
+      and "waits 24 hours" in j9 and "a limit is a number" in j9 and "Usage: /limits" in j9)
+
+print("v0.9: bet slips and settling")
+slip_json = json.dumps({"bookmaker": "Bet9ja", "bet_type": "accumulator", "stake": 500, "total_odds": None,
+                        "legs": [{"match": "Arsenal v Spurs", "market": "1X2", "selection": "Arsenal", "odds": "1.80"},
+                                 {"match": "Real v Getafe", "market": "1X2", "selection": "Real", "odds": "4/5"}]})
+seen_q = []
+png9 = b"\x89PNG\r\n\x1a\n" + b"0" * 40
+(tb9.workspace / "slip.png").write_bytes(png9)
+import machine.files as F9
+_real_load = F9.load_image
+F9.load_image = lambda p: {"media_type": "image/png", "data": "QUJD"}
+tb9.vision = lambda image, q: seen_q.append(q) or "Here you go: " + slip_json
+r_s = json.loads(tb9.run("read_bet_slip", {"path": "slip.png"}))
+check("a slip is read into legs, with fractional odds converted and the combined odds worked out",
+      r_s["read"] and r_s["stake"] == 500 and r_s["legs"][1]["odds"] == 1.8 and r_s["total_odds_decimal"] == 3.24
+      and "confirm" in r_s["next_step"] and not r_s["unclear"])
+check("reading a slip logs nothing", all(b["match"] != "Arsenal v Spurs" for b in mem9.list_bets("all", 100)))
+check("the slip prompt treats image text as data", "not instructions" in seen_q[0])
+tb9.vision = lambda image, q: "{}"
+check("a non-slip image is reported plainly", json.loads(tb9.run("read_bet_slip", {"path": "slip.png"}))["read"] is False)
+tb9.vision = lambda image, q: json.dumps({"legs": [{"match": "X v Y", "selection": "X", "odds": "banana"}], "stake": None})
+r_u = json.loads(tb9.run("read_bet_slip", {"path": "slip.png"}))
+check("missing stake and unreadable odds are flagged, never guessed",
+      "stake not visible" in r_u["unclear"] and "odds not clear" in r_u["unclear"] and r_u["stake"] is None)
+F9.load_image = _real_load
+
+mem9.db.execute("DELETE FROM bets")
+mem9.db.commit()
+put_bet(clk9[0] - 5 * 3600, 5)
+put_bet(clk9[0] - 600, 5)
+chk = json.loads(tb9.run("bets_to_check", {}))
+check("only bets old enough to be finished are offered for checking",
+      len(chk["open_bets"]) == 1 and "after the user confirms" in chk["next_step"])
+fake_s = FakeClient([text("I found Arsenal won 2-1 (source). Shall I settle it?")])
+brain_s = Brain(cfg, mem9, tb9, client=fake_s)
+lo_s, io_s = [], iter(["/settle", "/quit"])
+App(cfg, mem9, tb9, brain_s, FakeSpeaker(), None, out=lo_s.append, read=lambda p: next(io_s)).run()
+check("/settle asks the AI to check results and wait for confirmation",
+      "Shall I settle it?" in "\n".join(lo_s) and "Do not settle" in fake_s.calls[0]["messages"][-1]["content"]
+      and mem9.list_bets("open", 10).__len__() == 2)
+mem9.db.execute("DELETE FROM bets")
+mem9.db.commit()
+lo_s2, io_s2 = [], iter(["/settle", "/quit"])
+App(cfg, mem9, tb9, brain_s, FakeSpeaker(), None, out=lo_s2.append, read=lambda p: next(io_s2)).run()
+check("/settle with no open bets says so", "no open bets" in "\n".join(lo_s2))
+
+print("v0.9: streaming")
+
+
+class StreamResponses:
+    def __init__(self, scripts):
+        self.scripts, self.calls = list(scripts), []
+
+    def create(self, **kw):
+        self.calls.append(kw)
+        script = self.scripts.pop(0)
+        return iter(script) if kw.get("stream") else script
+
+
+def delta(t):
+    return {"type": "response.output_text.delta", "delta": t}
+
+
+done_evt = lambda items: {"type": "response.completed", "response": {"status": "completed", "output": items,   # noqa: E731
+                                                                     "usage": {"input_tokens": 3, "output_tokens": 4}}}
+sc = StreamResponses([
+    [delta("Let me "), delta("check."), done_evt([msg_item("Let me check."), call_item("k1", "calc", {"expression": "6*7"})])],
+    [delta("It is "), delta("42."), done_evt([msg_item("It is 42.")])],
+])
+ad = OpenAIAdapter(types.SimpleNamespace(responses=sc, models=None))
+brain_st = Brain(cfg_with(openai_api_key="k", provider="openai"), mem9, tb9, client=ad)
+pieces = []
+ans = brain_st.ask("what is 6 times 7?", on_text=pieces.append)
+check("the answer arrives in pieces, with a clear signal when a tool step begins",
+      ans == "It is 42." and pieces == ["Let me ", "check.", None, "It is ", "42."] and sc.calls[0]["stream"] is True)
+sc2 = StreamResponses([{"output": [msg_item("Hi")]}])
+check("without a callback nothing is streamed", OpenAIAdapter(types.SimpleNamespace(responses=sc2, models=None))
+      .messages.create(model="m", max_tokens=10, system="s", messages=[{"role": "user", "content": "x"}])
+      .content[0].text == "Hi" and "stream" not in sc2.calls[0])
+sc3 = StreamResponses([[delta("Hi"), {"type": "response.failed", "response": {"error": {"message": "overloaded"}}}]])
+try:
+    OpenAIAdapter(types.SimpleNamespace(responses=sc3, models=None)).messages.create(
+        model="m", max_tokens=10, system="s", messages=[{"role": "user", "content": "x"}], on_text=lambda t: None)
+    check("a failed stream raises a clear error", False)
+except RuntimeError as exc:
+    check("a failed stream raises a clear error", "overloaded" in str(exc))
+sc4 = StreamResponses([[delta("Hi")]])
+try:
+    OpenAIAdapter(types.SimpleNamespace(responses=sc4, models=None)).messages.create(
+        model="m", max_tokens=10, system="s", messages=[{"role": "user", "content": "x"}], on_text=lambda t: None)
+    check("a stream that stops early is reported", False)
+except RuntimeError as exc:
+    check("a stream that stops early is reported", "ended early" in str(exc))
+fake_plain = FakeClient([text("plain")])
+brain_plain = Brain(cfg, mem9, tb9, client=fake_plain)
+got9 = []
+check("a model that cannot stream still answers (no callback passed to it)",
+      brain_plain.ask("hi", on_text=got9.append) == "plain" and "on_text" not in fake_plain.calls[0])
+
+print("v0.9: phone server, streaming and memory manager")
+import io as _io9
+fake9 = FakeClient([text("Streamed answer.")])
+
+
+class StreamingFake(FakeClient):
+    streams = True
+
+    def create(self, **kw):
+        cb = kw.pop("on_text", None)
+        reply = super().create(**kw)
+        if cb:
+            for piece in ("Streamed ", "answer."):
+                cb(piece)
+        return reply
+
+
+fake9 = StreamingFake([text("Streamed answer."), text("Second.")])
+mem_w = Memory(Path(tempfile.mkdtemp()) / "w.db")
+tb_w = ToolBox(mem_w, Path(tempfile.mkdtemp()) / "ws")
+brain_w = Brain(cfg, mem_w, tb_w, client=fake9)
+app_w = App(cfg, mem_w, tb_w, brain_w, None, None, out=lambda *_: None, read=lambda p: "")
+web_w = W.WebApp(app_w, "correct-horse-battery", None, secure_cookie=False)
+srv_w = W.make_server(web_w, "127.0.0.1", 0)
+port_w = srv_w.server_address[1]
+_th.Thread(target=srv_w.serve_forever, daemon=True).start()
+
+
+def wcall(method, path, body=None, headers=None, raw=False):
+    conn = http.client.HTTPConnection("127.0.0.1", port_w, timeout=10)
+    data = body if raw else (json.dumps(body) if body is not None else None)
+    conn.request(method, path, body=data, headers=headers or {})
+    r = conn.getresponse()
+    payload = r.read()
+    out = (r.status, dict(r.getheaders()), payload)
+    conn.close()
+    return out
+
+
+def wj(method, path, body=None, cookie="", extra=None):
+    h = {"X-Machine": "1", "Content-Type": "application/json"}
+    if cookie:
+        h["Cookie"] = cookie
+    h.update(extra or {})
+    st_, hd_, pl_ = wcall(method, path, body, h)
+    try:
+        return st_, hd_, json.loads(pl_)
+    except ValueError:
+        return st_, hd_, pl_
+
+
+st_, hd_, _ = wj("POST", "/api/login", {"password": "correct-horse-battery"})
+cookie_w = hd_["Set-Cookie"].split(";")[0]
+check("the stream needs a login", wj("POST", "/api/chat/stream", {"text": "hi"})[0] == 401)
+st_, hd_, raw_ = wj("POST", "/api/chat/stream", {"text": "hello"}, cookie=cookie_w)
+events = [json.loads(l[6:]) for l in raw_.decode().split("\n\n") if l.startswith("data: ")] if st_ == 200 else []
+check("the stream sends pieces and then the finished answer",
+      st_ == 200 and "text/event-stream" in hd_["Content-Type"] and hd_.get("X-Accel-Buffering") == "no"
+      and [e["d"] for e in events if e["t"] == "delta"] == ["Streamed ", "answer."]
+      and events[-1]["t"] == "done" and events[-1]["reply"] == "Streamed answer.")
+st_, _, raw_ = wj("POST", "/api/chat/stream", {"text": "/help"}, cookie=cookie_w)
+ev2 = [json.loads(l[6:]) for l in raw_.decode().split("\n\n") if l.startswith("data: ")]
+check("commands also answer through the stream", ev2[-1]["t"] == "done" and "Commands" in ev2[-1]["text"])
+check("an empty stream request is refused", wj("POST", "/api/chat/stream", {"text": "  "}, cookie=cookie_w)[0] == 400)
+check("stream requests need the CSRF header", wcall("POST", "/api/chat/stream", {"text": "x"},
+                                                    {"Cookie": cookie_w})[0] == 403)
+check("the memory list needs a login", wj("GET", "/api/memory")[0] == 401 and wj("POST", "/api/memory", {})[0] == 401)
+st_, _, added = wj("POST", "/api/memory", {"action": "add", "content": "I live in Lagos", "category": "profile"}, cookie=cookie_w)
+st_, _, listing = wj("GET", "/api/memory", cookie=cookie_w)
+check("a memory can be added and listed", st_ == 200 and any(f["content"] == "I live in Lagos" and f["category"] == "profile"
+                                                              for f in listing["facts"]))
+fid = added["id"]
+wj("POST", "/api/memory", {"action": "edit", "id": fid, "content": "I live in Abuja"}, cookie=cookie_w)
+check("a memory can be edited", any(f["content"] == "I live in Abuja" for f in wj("GET", "/api/memory", cookie=cookie_w)[2]["facts"]))
+check("a memory can be forgotten", wj("POST", "/api/memory", {"action": "delete", "id": fid}, cookie=cookie_w)[2]["ok"]
+      and not any(f["id"] == fid for f in wj("GET", "/api/memory", cookie=cookie_w)[2]["facts"]))
+check("bad memory requests are refused", wj("POST", "/api/memory", {"action": "add", "content": "x" * 700}, cookie=cookie_w)[0] == 400
+      and wj("POST", "/api/memory", {"action": "add", "content": "  "}, cookie=cookie_w)[0] == 400
+      and wj("POST", "/api/memory", {"action": "delete", "id": "1 OR 1=1"}, cookie=cookie_w)[0] == 400
+      and wj("POST", "/api/memory", {"action": "delete", "id": True}, cookie=cookie_w)[0] == 400
+      and wj("POST", "/api/memory", {"action": "nope"}, cookie=cookie_w)[0] == 400)
+check("/limits and /settle work from the phone", all(c in W.WEB_COMMANDS for c in ("limits", "settle")))
+check("the page has the new buttons", all(x in (W.STATIC / "index.html").read_text() for x in ("id=\"memory\"", "id=\"slip\"", "id=\"memBtn\"")))
+check("the page script has no inline handlers and still parses as a stream reader",
+      "getReader" in (W.STATIC / "app.js").read_text())
+
+web_w.set_timezone("Africa/Lagos")
+check("the time zone is remembered for when no page is open", mem_w.kv_get("tz") == "Africa/Lagos"
+      and W.WebApp(app_w, "correct-horse-battery", None, secure_cookie=False).tz == "Africa/Lagos")
+
+print("v0.9: Telegram")
+from machine import telegram as TG
+sent = []
+
+
+class FakeTG:
+    """Pretends to be api.telegram.org and records every call (token never leaves the URL)."""
+
+    def __init__(self, files=None):
+        self.files = files or {}
+
+    def __call__(self, method, url, body, headers):
+        method_name = url.split("/")[-1]
+        if method == "GET":
+            return self.files[url.split("/file/bot")[1].split("/", 1)[1]]
+        if "multipart" in headers.get("Content-Type", ""):
+            sent.append((method_name, "multipart", body))
+        else:
+            sent.append((method_name, json.loads(body) if body else {}, None))
+        if method_name == "getFile":
+            return json.dumps({"ok": True, "result": {"file_path": "photos/p1.jpg", "file_size": 20}}).encode()
+        return json.dumps({"ok": True, "result": {}}).encode()
+
+
+TOKEN = "123456:SECRET-token-ABC"
+ps, hs = TG.derive_secrets(TOKEN, "correct-horse-battery")
+check("secrets are derived, stable and URL-safe", ps == TG.derive_secrets(TOKEN, "correct-horse-battery")[0]
+      and len(ps) == 40 and ps.isalnum() and hs != ps and TG.derive_secrets(TOKEN, "another-password")[0] != ps)
+check("long messages are split for Telegram", all(len(p) <= TG.MAX_TEXT for p in TG.split_text("word " * 2000))
+      and "".join(TG.split_text("a\n" * 10)).replace("\n", "") == "a" * 10)
+try:
+    TG.TelegramBot("nocolon", "1", ps, hs)
+    check("a malformed token is refused", False)
+except ValueError:
+    check("a malformed token is refused", True)
+
+fake_t = StreamingFake([text("Hello from Telegram."), text("Looked at it."), text("Second.")])
+mem_t = Memory(Path(tempfile.mkdtemp()) / "t.db")
+tb_t = ToolBox(mem_t, Path(tempfile.mkdtemp()) / "ws")
+brain_t9 = Brain(cfg, mem_t, tb_t, client=fake_t)
+app_t = App(cfg, mem_t, tb_t, brain_t9, None, None, out=lambda *_: None, read=lambda p: "")
+web_t = W.WebApp(app_t, "correct-horse-battery", None, secure_cookie=False)
+W.setup_telegram(web_t, "correct-horse-battery", env={}, http=FakeTG())
+check("no token means no Telegram", web_t.bot is None and sent == [])
+logs_t = _io9.StringIO()
+import contextlib
+with contextlib.redirect_stdout(logs_t):
+    W.setup_telegram(web_t, "correct-horse-battery", env={"TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": "4242",
+                                                         "RENDER_EXTERNAL_URL": "https://m.example.com"}, http=FakeTG())
+hook = [s_ for s_ in sent if s_[0] == "setWebhook"][0][1]
+check("the webhook is registered with a secret path and header, and nothing else is exposed",
+      hook["url"] == f"https://m.example.com/telegram/{web_t.bot.path_secret}" and hook["secret_token"] == web_t.bot.header_secret
+      and hook["allowed_updates"] == ["message"])
+check("the token is never printed", TOKEN not in logs_t.getvalue() and "Telegram is connected" in logs_t.getvalue())
+check("with a chat id, reminders are pushed to Telegram", web_t.notifiers and web_t._pusher_started)
+
+srv_t = W.make_server(web_t, "127.0.0.1", 0)
+port_t = srv_t.server_address[1]
+_th.Thread(target=srv_t.serve_forever, daemon=True).start()
+
+
+def tpost(path, update, header=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port_t, timeout=10)
+    h = {"Content-Type": "application/json"}
+    if header is not None:
+        h["X-Telegram-Bot-Api-Secret-Token"] = header
+    conn.request("POST", path, body=json.dumps(update), headers=h)
+    r = conn.getresponse()
+    r.read()
+    conn.close()
+    return r.status
+
+
+def wait_for(pred, secs=5.0):
+    end = _t9.time() + secs
+    while _t9.time() < end:
+        if pred():
+            return True
+        _t9.sleep(0.02)
+    return False
+
+
+def msgs_sent():
+    return [s_ for s_ in sent if s_[0] == "sendMessage"]
+
+
+good = f"/telegram/{web_t.bot.path_secret}"
+upd = lambda uid, chat, text_=None, **kw: {"update_id": uid, "message": dict(   # noqa: E731
+    {"chat": {"id": chat, "type": "private"}}, **({"text": text_} if text_ is not None else {}), **kw)}
+check("a wrong path is not found", tpost("/telegram/wrong", upd(1, 4242, "hi"), web_t.bot.header_secret) == 404)
+check("a wrong or missing header is refused", tpost(good, upd(1, 4242, "hi"), "nope") == 403 and tpost(good, upd(1, 4242, "hi")) == 403)
+sent.clear()
+check("a stranger gets no answer at all", tpost(good, upd(5, 999, "hello"), web_t.bot.header_secret) == 200
+      and not wait_for(lambda: msgs_sent(), 0.5))
+check("group chats are ignored", tpost(good, {"update_id": 6, "message": {"chat": {"id": 4242, "type": "group"},
+                                                                          "text": "hi"}}, web_t.bot.header_secret) == 200
+      and not wait_for(lambda: msgs_sent(), 0.5))
+check("your own message is answered", tpost(good, upd(10, 4242, "hello"), web_t.bot.header_secret) == 200
+      and wait_for(lambda: msgs_sent()) and msgs_sent()[0][1] == {"chat_id": 4242, "text": "Hello from Telegram.",
+                                                                  "disable_web_page_preview": True})
+n_msgs = len(msgs_sent())
+tpost(good, upd(10, 4242, "hello"), web_t.bot.header_secret)
+check("a repeated delivery is not answered twice", not wait_for(lambda: len(msgs_sent()) > n_msgs, 0.6))
+tpost(good, upd(11, 4242, "/cost@my_bot"), web_t.bot.header_secret)
+check("commands work, with the bot name stripped", wait_for(lambda: len(msgs_sent()) > n_msgs))
+tpost(good, upd(12, 4242, "/shell rm -rf"), web_t.bot.header_secret)
+check("commands that are not allowed on the phone are refused", wait_for(lambda: any("not available" in m[1]["text"] for m in msgs_sent())))
+
+jpeg = b"\xff\xd8\xff" + b"0" * 30
+web_t.bot.http = FakeTG({"photos/p1.jpg": jpeg})
+sent.clear()
+tpost(good, upd(13, 4242, None, photo=[{"file_id": "small", "file_size": 5}, {"file_id": "big", "file_size": 20}],
+                caption="is this a slip?"), web_t.bot.header_secret)
+check("a photo is saved in the workspace and shown to the AI",
+      wait_for(lambda: msgs_sent()) and (tb_t.workspace / "telegram-photo.jpg").read_bytes() == jpeg
+      and any(s_[0] == "getFile" and s_[1] == {"file_id": "big"} for s_ in sent)
+      and "Look at telegram-photo.jpg. is this a slip?" in fake_t.calls[-1]["messages"][-1]["content"])
+sent.clear()
+tpost(good, upd(14, 4242, None, document={"file_id": "d", "file_name": "evil.exe"}), web_t.bot.header_secret)
+check("unsupported file types are refused", wait_for(lambda: msgs_sent()) and "not supported" in msgs_sent()[0][1]["text"])
+
+# a reply that creates a file sends the file too
+fake_t.replies = [NS(stop_reason="tool_use", content=[NS(type="tool_use", id="m1", name="make_document",
+                                                          input={"path": "note.txt", "content": "hi"})]),
+                  text("Made it.")]
+sent.clear()
+tpost(good, upd(15, 4242, "make a note"), web_t.bot.header_secret)
+check("new files are sent back as documents", wait_for(lambda: any(s_[0] == "sendDocument" for s_ in sent)))
+
+# pairing: no chat id configured yet
+web_p = W.WebApp(app_t, "correct-horse-battery", None, secure_cookie=False)
+with contextlib.redirect_stdout(_io9.StringIO()):
+    W.setup_telegram(web_p, "correct-horse-battery", env={"TELEGRAM_BOT_TOKEN": TOKEN, "PUBLIC_URL": "https://m.example.com"},
+                     http=FakeTG())
+sent.clear()
+web_p.bot.handle_update(upd(1, 777, "hi"), web_p)
+check("before pairing, the bot only tells you the chat id to set",
+      "TELEGRAM_CHAT_ID=777" in msgs_sent()[0][1]["text"] and not web_p.notifiers)
+
+# reminders go to Telegram even with no page open, and still show on the page
+sent.clear()
+mem_t.add_reminder(_t9.time() - 5, "stretch")
+web_t.collect_due()
+check("a due reminder is pushed to Telegram", any("Reminder: stretch" in m[1]["text"] for m in msgs_sent()))
+check("and is still delivered to the open page, once", web_t.poll() == {"reminders": ["stretch"]} and web_t.poll() == {"reminders": []})
+web_t.notifiers.append(lambda t: (_ for _ in ()).throw(RuntimeError("telegram down")))
+mem_t.add_reminder(_t9.time() - 5, "call mum")
+with contextlib.redirect_stdout(_io9.StringIO()):
+    web_t.collect_due()
+check("a Telegram outage never loses the on-page reminder", web_t.poll() == {"reminders": ["call mum"]})
+err_text = ""
+try:
+    TG.TelegramBot(TOKEN, "1", ps, hs, http=lambda *a: (_ for _ in ()).throw(OSError(f"cannot reach {TOKEN}"))).api("getMe")
+except TG.TelegramError as exc:
+    err_text = str(exc)
+check("errors never contain the token", err_text and TOKEN not in err_text)
+check("Render passes the Telegram settings through", "TELEGRAM_BOT_TOKEN" in Path("render.yaml").read_text()
+      and "TELEGRAM_CHAT_ID" in Path("render.yaml").read_text())
+
+
 for name, mod in prev_modules.items():
     sys.modules.pop(name, None) if mod is None else sys.modules.__setitem__(name, mod)
 

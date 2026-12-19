@@ -91,6 +91,51 @@ function fillPersonas() {
 }
 
 // ---------------------------------------------------------------- talking to the server
+function showResult(wait, data) {
+  if (wait) wait.remove();
+  if (data.error) { addMsg("sys", data.error); return; }
+  const notes = (data.text || "").split("\n").filter((l) => /^\[.*\]$/.test(l.trim()));
+  notes.forEach((n) => addMsg("sys", n.trim()));
+  if (data.reply) {
+    addMsg("ai", data.reply, { tag: personaLabel(data.persona), files: data.files });
+    speak(data.reply, data.persona);
+  } else if (data.text) {
+    addMsg("sys", data.text, { files: data.files });
+  }
+}
+
+// Reads the answer as it is written (server-sent events over fetch). Returns the final result object.
+async function streamChat(text, tz, bubble) {
+  const r = await api("/api/chat/stream", { method: "POST", json: { text, tz } });
+  if (r.status === 401) return { unauthorized: true };
+  if (!r.ok || !r.body) {
+    const err = await r.json().catch(() => ({}));
+    return { error: err.error || "Could not reach the server." };
+  }
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "", shown = "", final = null;
+  const paint = () => { bubble.classList.remove("typing"); bubble.textContent = ""; linkify(bubble, shown);
+    $("#log").scrollTop = $("#log").scrollHeight; };
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n\n")) !== -1) {
+      const block = buf.slice(0, i); buf = buf.slice(i + 2);
+      const line = block.split("\n").find((l) => l.startsWith("data: "));
+      if (!line) continue;                       // a ": ping" keep-alive
+      let ev; try { ev = JSON.parse(line.slice(6)); } catch (e) { continue; }
+      if (ev.t === "delta") { shown += ev.d; paint(); }
+      else if (ev.t === "reset") { shown = ""; bubble.textContent = ""; bubble.classList.add("typing"); }
+      else if (ev.t === "done") final = ev;
+      else if (ev.t === "error") final = { error: ev.error };
+    }
+  }
+  return final || { error: "The connection dropped before the answer finished. Try again." };
+}
+
 async function send(text) {
   text = text.trim();
   if (!text || state.busy) return;
@@ -101,24 +146,17 @@ async function send(text) {
   wait.classList.add("typing");
   try {
     const tz = (Intl.DateTimeFormat().resolvedOptions().timeZone) || "";
-    const r = await api("/api/chat", { method: "POST", json: { text, tz } });
-    if (r.status === 401) { wait.remove(); showLogin(); return; }
-    const data = await r.json();
-    wait.remove();
-    if (data.error) { addMsg("sys", data.error); return; }
-    await refreshState(false);
-    setPersona(data.persona);
-    const notes = (data.text || "").split("\n").filter((l) => /^\[.*\]$/.test(l.trim()));
-    notes.forEach((n) => addMsg("sys", n.trim()));
-    if (data.reply) {
-      addMsg("ai", data.reply, { tag: personaLabel(data.persona), files: data.files });
-      speak(data.reply, data.persona);
-    } else if (data.text) {
-      addMsg("sys", data.text, { files: data.files });
+    let data;
+    try {
+      data = await streamChat(text, tz, wait);
+    } catch (e) {
+      data = { error: "Could not reach the server. If it was asleep, wait a minute and try again." };
     }
-  } catch (e) {
-    wait.remove();
-    addMsg("sys", "Could not reach the server. If it was asleep, wait a minute and try again.");
+    if (data.unauthorized) { wait.remove(); showLogin(); return; }
+    await refreshState(false);
+    if (data.persona) setPersona(data.persona);
+    if (data.reply && wait.isConnected) wait.remove();        // replaced by the final, formatted message
+    showResult(wait.isConnected ? wait : null, data);
   } finally {
     state.busy = false;
   }
@@ -242,7 +280,7 @@ $("#composer").addEventListener("submit", (e) => {
   const t = box.value; box.value = ""; autosize(); send(t);
 });
 $("#persona").addEventListener("change", (e) => send("/persona " + e.target.value));
-$("#file").addEventListener("change", async (e) => {
+async function uploadPicked(e, isSlip) {
   const f = e.target.files[0]; e.target.value = "";
   if (!f) return;
   addMsg("sys", "Uploading " + f.name + " ...");
@@ -250,8 +288,62 @@ $("#file").addEventListener("change", async (e) => {
     headers: { "Content-Type": "application/octet-stream" } });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) { addMsg("sys", data.error || "Upload failed."); return; }
+  if (isSlip) { send("Read the bet slip " + data.name + " and show me what you found. Do not log it until I confirm."); return; }
   box.value = (/\.(png|jpe?g|webp|gif)$/i.test(data.name) ? "Look at " : "Read ") + data.name + " and ";
   autosize(); box.focus();
+}
+$("#file").addEventListener("change", (e) => uploadPicked(e, false));
+$("#slip").addEventListener("change", (e) => uploadPicked(e, true));
+
+// ---------------------------------------------------------------- memory manager
+async function loadMemory() {
+  const list = $("#memList");
+  list.textContent = "Loading ...";
+  try {
+    const r = await api("/api/memory");
+    if (r.status === 401) { $("#memory").close(); showLogin(); return; }
+    const data = await r.json();
+    list.textContent = "";
+    if (!data.facts.length) { list.textContent = "Nothing remembered yet."; return; }
+    data.facts.forEach((f) => {
+      const row = document.createElement("div");
+      row.className = "mem";
+      const txt = document.createElement("span");
+      txt.textContent = f.content;
+      const cat = document.createElement("small");
+      cat.textContent = f.category;
+      const edit = document.createElement("button");
+      edit.className = "mini"; edit.textContent = "Edit"; edit.type = "button";
+      edit.addEventListener("click", async () => {
+        const v = prompt("Change this memory:", f.content);
+        if (v === null || !v.trim()) return;
+        await memoryCall({ action: "edit", id: f.id, content: v });
+      });
+      const del = document.createElement("button");
+      del.className = "mini danger"; del.textContent = "Forget"; del.type = "button";
+      del.addEventListener("click", async () => {
+        if (confirm("Forget this?")) await memoryCall({ action: "delete", id: f.id });
+      });
+      const top = document.createElement("div"); top.className = "memtop";
+      top.appendChild(cat); top.appendChild(edit); top.appendChild(del);
+      row.appendChild(txt); row.appendChild(top);
+      list.appendChild(row);
+    });
+  } catch (e) { list.textContent = "Could not load memories."; }
+}
+async function memoryCall(json) {
+  const r = await api("/api/memory", { method: "POST", json });
+  if (!r.ok) { const d = await r.json().catch(() => ({})); alert(d.error || "That did not work."); }
+  await loadMemory();
+}
+$("#memBtn").addEventListener("click", () => { $("#settings").close(); $("#memory").showModal(); loadMemory(); });
+$("#closeMemory").addEventListener("click", () => $("#memory").close());
+$("#memAddForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const v = $("#memNew").value.trim();
+  if (!v) return;
+  $("#memNew").value = "";
+  await memoryCall({ action: "add", content: v, category: "general" });
 });
 
 // ---------------------------------------------------------------- settings

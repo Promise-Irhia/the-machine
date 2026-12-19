@@ -28,13 +28,15 @@ STATIC = Path(__file__).resolve().parent / "web_static"
 SESSION_SECONDS = 30 * 24 * 3600
 MAX_CHAT_BYTES = 20_000
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+MAX_FACT_CHARS = 600
 LOGIN_FAILS, LOGIN_WINDOW = 5, 15 * 60
 CHAT_PER_MINUTE = 20
 UPLOAD_TYPES = {".pdf", ".docx", ".xlsx", ".csv", ".txt", ".md", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
 INLINE_TYPES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 # commands that make sense on a phone; everything else (microphone, local files, the PC) is blocked here
 WEB_COMMANDS = {"help", "personas", "persona", "set", "memory", "forget", "reflect", "clear", "provider", "models",
-                "reasoning", "search", "cost", "bets", "reminders", "name", "names", "briefing"}
+                "reasoning", "search", "cost", "bets", "reminders", "name", "names", "briefing", "limits",
+                "settle"}
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -109,10 +111,17 @@ class WebApp:
         self.lock = threading.Lock()
         self.tz = None
         self._chats: deque = deque()
+        self.notifiers: list = []            # called with each due reminder's text (Telegram)
+        self.bot = None                      # the Telegram bot, when configured
+        self._due: list[str] = []            # reminders waiting for the open page to show them
+        self._pusher_started = False
         # things that act on the server itself are switched off: the phone must never open or read the server
         app.tools.confirm = lambda prompt: False
         app.tools.screen_grabber = self._no_screen
         self.workspace = app.tools.workspace
+        saved_tz = app.memory.kv_get("tz")
+        if saved_tz:
+            self.set_timezone(saved_tz, remember=False)
 
     @staticmethod
     def _no_screen():
@@ -148,7 +157,7 @@ class WebApp:
                 out.append({"name": p.name, "bytes": p.stat().st_size})
         return out[:200]
 
-    def set_timezone(self, tz: str | None) -> bool:
+    def set_timezone(self, tz: str | None, remember: bool = True) -> bool:
         """Use the phone's time zone for 'remind me at 5 pm', 'good morning' and the clock (the host runs on UTC)."""
         if not tz or len(tz) > 64 or not re.fullmatch(r"[A-Za-z0-9_+\-/]+", tz):
             return False
@@ -160,10 +169,51 @@ class WebApp:
         os.environ["TZ"] = tz
         if hasattr(time, "tzset"):
             time.tzset()
+        if remember and tz != self.tz:
+            self.app.memory.kv_set("tz", tz)      # Telegram and reminders keep using it when no page is open
         self.tz = tz
         return True
 
-    def chat(self, text: str, tz: str | None = None) -> dict:
+    def save_upload(self, name: str, data: bytes) -> str:
+        """Store an uploaded file in the workspace under a safe, unused name; returns the name."""
+        name = safe_filename(name)
+        if os.path.splitext(name)[1] not in UPLOAD_TYPES:
+            raise ValueError("That file type is not supported.")
+        if not data or len(data) > MAX_UPLOAD_BYTES:
+            raise ValueError("File is empty or larger than 15 MB.")
+        target, n = self.workspace / name, 1
+        while target.exists():
+            n += 1
+            target = self.workspace / f"{Path(name).stem}-{n}{Path(name).suffix}"
+        target.write_bytes(data)
+        return target.name
+
+    # ---- memory manager -----------------------------------------------------------------------
+    def memory_list(self) -> list[dict]:
+        with self.lock:
+            return [{"id": f["id"], "category": f["category"], "content": f["content"]}
+                    for f in self.app.memory.list_facts(500)]
+
+    def memory_change(self, action: str, fact_id=None, content: str = "", category: str = "") -> dict:
+        content = (content or "").strip()
+        if len(content) > MAX_FACT_CHARS:
+            raise ValueError("That memory is too long.")
+        with self.lock:
+            mem = self.app.memory
+            if action == "add":
+                new_id = mem.add_fact(content, category or "general")
+                result = {"id": new_id}
+            elif action == "edit" and isinstance(fact_id, int):
+                result = {"ok": mem.update_fact(fact_id, content, category or None)}
+            elif action == "delete" and isinstance(fact_id, int):
+                result = {"ok": mem.forget(fact_id)}
+            else:
+                raise ValueError("bad request")
+            if self.syncer is not None:
+                self.syncer.touch()
+        return result
+
+    def chat(self, text: str, tz: str | None = None, on_text=None) -> dict:
         text = (text or "").strip()
         if not text:
             raise ValueError("empty message")
@@ -174,6 +224,7 @@ class WebApp:
             app = self.app
             app.out = app.tools.notify = lines.append
             app.last_reply = ""
+            app.on_text = on_text
             try:
                 if text.startswith("/"):
                     cmd = text[1:].partition(" ")[0].lower()
@@ -185,6 +236,8 @@ class WebApp:
                     app.converse(text)
             except Exception as exc:
                 lines.append(app._api_error(exc, app._provider_name()))
+            finally:
+                app.on_text = None
             if self.syncer is not None:
                 self.syncer.touch()
         new_files = [f for f in self.list_files() if f["name"] not in before]
@@ -197,12 +250,42 @@ class WebApp:
             "files": new_files,
         }
 
-    def poll(self) -> dict:
+    # ---- reminders -----------------------------------------------------------------------------
+    def collect_due(self) -> None:
+        """Take reminders that are due, hand them to Telegram (if set up) and keep them for the open page."""
         with self.lock:
             due = self.app.memory.take_due_reminders()
-        if due and self.syncer is not None:
+        if not due:
+            return
+        if self.syncer is not None:
             self.syncer.touch()
-        return {"reminders": [r["text"] for r in due]}
+        for r in due:
+            self._due.append(r["text"])
+            for notify in self.notifiers:
+                try:
+                    notify(r["text"])
+                except Exception as exc:              # a Telegram outage must not lose the on-page reminder
+                    print(f"Reminder push failed: {type(exc).__name__}")
+
+    def poll(self) -> dict:
+        self.collect_due()
+        out, self._due = self._due, []
+        return {"reminders": out}
+
+    def start_reminder_pusher(self, every: float = 15.0) -> None:
+        """With Telegram on, reminders are sent when due even if no page is open."""
+        if self._pusher_started:
+            return
+        self._pusher_started = True
+
+        def loop():
+            while True:
+                time.sleep(every)
+                try:
+                    self.collect_due()
+                except Exception as exc:
+                    print(f"Reminder check failed: {type(exc).__name__}")
+        threading.Thread(target=loop, daemon=True, name="reminder-push").start()
 
 
 def make_handler(web: WebApp):
@@ -222,10 +305,11 @@ def make_handler(web: WebApp):
             fwd = self.headers.get("X-Forwarded-For", "")
             return fwd.split(",")[-1].strip() if fwd else self.client_address[0]
 
-        def _headers(self, status: int, ctype: str, length: int, extra: dict | None = None, cache: bool = False):
+        def _headers(self, status: int, ctype: str, length: int | None, extra: dict | None = None, cache: bool = False):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(length))
+            if length is not None:
+                self.send_header("Content-Length", str(length))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
@@ -274,6 +358,71 @@ def make_handler(web: WebApp):
                 return False
             return True
 
+        # ---- streaming chat -------------------------------------------------------------------
+        def _chat_stream(self):
+            raw = self._body(MAX_CHAT_BYTES)
+            if raw is None:
+                return self._json(413, {"error": "message too long"})
+            try:
+                body = json.loads(raw)
+                text, tz = str(body.get("text", "")), body.get("tz")
+            except (ValueError, AttributeError):
+                return self._json(400, {"error": "bad request"})
+            if not text.strip():
+                return self._json(400, {"error": "empty message"})
+            if not web.rate_ok():
+                return self._json(429, {"error": "Slow down a little."})
+            self.close_connection = True
+            self._headers(200, "text/event-stream", None,
+                          {"Connection": "close", "X-Accel-Buffering": "no"})
+            wlock, state = threading.Lock(), {"alive": True}
+
+            def emit(obj=None, comment=None):
+                if not state["alive"]:
+                    return
+                data = (f": {comment}\n\n" if comment else f"data: {json.dumps(obj)}\n\n").encode()
+                with wlock:
+                    try:
+                        self.wfile.write(data)
+                        self.wfile.flush()
+                    except (OSError, ValueError):
+                        state["alive"] = False        # the phone went away: finish the answer quietly
+
+            def on_text(piece):
+                emit({"t": "reset"} if piece is None else {"t": "delta", "d": piece})
+
+            done = threading.Event()
+
+            def beat():                              # keeps proxies from closing a quiet connection
+                while not done.wait(10):
+                    emit(comment="ping")
+            threading.Thread(target=beat, daemon=True).start()
+            try:
+                result = web.chat(text, tz if isinstance(tz, str) else None, on_text=on_text)
+                emit(dict(result, t="done"))
+            except ValueError as exc:
+                emit({"t": "error", "error": str(exc)})
+            except Exception as exc:
+                emit({"t": "error", "error": f"Something went wrong ({type(exc).__name__})."})
+            finally:
+                done.set()
+
+        # ---- Telegram webhook ------------------------------------------------------------------
+        def _telegram(self, path):
+            bot = web.bot
+            if bot is None or not hmac.compare_digest(path[len("/telegram/"):], bot.path_secret):
+                return self._json(404, {"error": "not found"})
+            if not bot.verify(self.headers.get("X-Telegram-Bot-Api-Secret-Token")):
+                return self._json(403, {"error": "bad request"})
+            raw = self._body(1_000_000)
+            try:
+                update = json.loads(raw or b"{}")
+            except ValueError:
+                return self._json(400, {"error": "bad request"})
+            self._json(200, {"ok": True})                 # answer Telegram at once; the reply is sent afterwards
+            if bot.fresh(update.get("update_id")) and web.rate_ok():
+                threading.Thread(target=bot.handle_update, args=(update, web), daemon=True).start()
+
         # ---- GET -----------------------------------------------------------------------------
         def do_GET(self):
             url = urlparse(self.path)
@@ -296,6 +445,10 @@ def make_handler(web: WebApp):
                 if not self._need_auth():
                     return
                 return self._json(200, {"files": web.list_files()})
+            if path == "/api/memory":
+                if not self._need_auth():
+                    return
+                return self._json(200, {"facts": web.memory_list()})
             if path.startswith("/api/files/"):
                 if not self._need_auth():
                     return
@@ -314,6 +467,8 @@ def make_handler(web: WebApp):
         # ---- POST ----------------------------------------------------------------------------
         def do_POST(self):
             path = urlparse(self.path).path
+            if path.startswith("/telegram/"):
+                return self._telegram(path)
             if not self._csrf_ok():
                 return self._json(403, {"error": "bad request"})
             if path == "/api/login":
@@ -351,6 +506,18 @@ def make_handler(web: WebApp):
                     return self._json(200, web.chat(text, tz if isinstance(tz, str) else None))
                 except ValueError as exc:
                     return self._json(400, {"error": str(exc)})
+            if path == "/api/chat/stream":
+                return self._chat_stream()
+            if path == "/api/memory":
+                raw = self._body(5000)
+                try:
+                    body = json.loads(raw or b"{}")
+                    fid = body.get("id")
+                    return self._json(200, web.memory_change(
+                        str(body.get("action", "")), fid if isinstance(fid, int) and not isinstance(fid, bool) else None,
+                        str(body.get("content", "")), str(body.get("category", ""))[:30]))
+                except (ValueError, AttributeError) as exc:
+                    return self._json(400, {"error": str(exc) if isinstance(exc, ValueError) else "bad request"})
             if path == "/api/upload":
                 qs = parse_qs(urlparse(self.path).query)
                 name = safe_filename((qs.get("name") or ["file"])[0])
@@ -359,12 +526,7 @@ def make_handler(web: WebApp):
                 data = self._body(MAX_UPLOAD_BYTES)
                 if not data:
                     return self._json(413, {"error": "File is empty or larger than 15 MB."})
-                target, n = web.workspace / name, 1
-                while target.exists():
-                    n += 1
-                    target = web.workspace / f"{Path(name).stem}-{n}{Path(name).suffix}"
-                target.write_bytes(data)
-                return self._json(200, {"name": target.name})
+                return self._json(200, {"name": web.save_upload(name, data)})
             self._json(404, {"error": "not found"})
 
     return Handler
@@ -403,4 +565,37 @@ def build_web(cfg_loader=None):
         syncer.dirty = False
         syncer.start_background()
     secure = os.environ.get("MACHINE_WEB_INSECURE", "").strip() != "1"
-    return WebApp(app, password, syncer, secure_cookie=secure), syncer
+    web = WebApp(app, password, syncer, secure_cookie=secure)
+    setup_telegram(web, password)
+    return web, syncer
+
+
+def setup_telegram(web: WebApp, password: str, env=None, http=None) -> None:
+    """Turn Telegram on when TELEGRAM_BOT_TOKEN is set. The token is never printed."""
+    from .telegram import TelegramBot, TelegramError, derive_secrets
+    env = os.environ if env is None else env
+    token = (env.get("TELEGRAM_BOT_TOKEN") or "").strip().strip("\"'")
+    if not token:
+        return
+    try:
+        path_secret, header_secret = derive_secrets(token, password)
+        bot = TelegramBot(token, (env.get("TELEGRAM_CHAT_ID") or "").strip(), path_secret, header_secret, http=http)
+    except ValueError as exc:
+        print(f"Telegram is off: {exc}")
+        return
+    web.bot = bot
+    base = (env.get("PUBLIC_URL") or env.get("RENDER_EXTERNAL_URL") or "").strip()
+    if not base:
+        print("Telegram is off: no public address (Render sets RENDER_EXTERNAL_URL; elsewhere set PUBLIC_URL).")
+        return
+    try:
+        bot.set_webhook(base)
+    except TelegramError as exc:
+        print(f"Telegram webhook failed: {exc}")
+        return
+    if bot.chat_id is None:
+        print("Telegram is connected, but TELEGRAM_CHAT_ID is not set yet: message your bot to get the number.")
+    else:
+        web.notifiers.append(bot.notify)
+        web.start_reminder_pusher()
+        print("Telegram is connected. Reminders are sent there.")

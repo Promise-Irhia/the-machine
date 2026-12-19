@@ -22,3 +22,7 @@ services:
         sync: false
       - key: MACHINE_BUDGET_USD
         sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false

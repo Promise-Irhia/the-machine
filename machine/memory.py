@@ -121,6 +121,18 @@ class Memory:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def update_fact(self, fact_id: int, content: str, category: str | None = None) -> bool:
+        content = content.strip()
+        if not content:
+            raise ValueError("empty fact")
+        if category:
+            cur = self.db.execute("UPDATE facts SET content = ?, category = ? WHERE id = ?",
+                                  (content, category.strip().lower(), int(fact_id)))
+        else:
+            cur = self.db.execute("UPDATE facts SET content = ? WHERE id = ?", (content, int(fact_id)))
+        self.db.commit()
+        return cur.rowcount > 0
+
     def forget(self, fact_id: int) -> bool:
         cur = self.db.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
         self.db.commit()

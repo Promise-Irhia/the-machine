@@ -1,6 +1,8 @@
 """Bet tracker maths: did the betting actually make money, and was the edge real?"""
 from __future__ import annotations
 
+import re
+
 
 def streaks(results: list[str]) -> tuple[int, int]:
     """Longest winning and losing runs in settled order."""
@@ -59,3 +61,25 @@ def report(bets: list[dict]) -> dict:
         out["verdict"] = (f"{n} settled bets is a reasonable sample. If ROI is negative, the approach loses money "
                           "after the bookmaker's margin; do not raise stakes to win it back.")
     return out
+
+
+def parse_odds(text) -> float | None:
+    """Decimal odds from what a slip shows: 2.50, 5/2, +150, -110, evens. None when it is not odds."""
+    if isinstance(text, (int, float)):
+        return float(text) if text > 1.0 else None
+    t = str(text or "").strip().lower().replace(",", ".")
+    if not t:
+        return None
+    if t in ("evens", "even", "evs", "ev"):
+        return 2.0
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)", t)
+    if m and float(m.group(2)) > 0:
+        return round(1 + float(m.group(1)) / float(m.group(2)), 3)
+    m = re.fullmatch(r"([+-])(\d{3,4})", t)
+    if m:
+        n = float(m.group(2))
+        return round(1 + n / 100, 3) if m.group(1) == "+" else round(1 + 100 / n, 3)
+    m = re.fullmatch(r"\d+(?:\.\d+)?", t)
+    if m and float(t) > 1.0:
+        return float(t)
+    return None

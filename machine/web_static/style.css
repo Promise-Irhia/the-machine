@@ -59,3 +59,12 @@ dialog h2{margin:0 0 10px;font-size:18px}
 .row.check{justify-content:flex-start}
 .row.check input{width:22px;height:22px;flex:none}
 .row.buttons button{flex:1}
+
+#memList{max-height:50vh;overflow-y:auto;display:grid;gap:8px;margin:8px 0}
+.mem{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:10px 12px;overflow-wrap:anywhere}
+.memtop{display:flex;gap:8px;align-items:center;margin-top:6px}
+.memtop small{color:var(--dim);flex:1}
+button.mini{padding:5px 10px;font-size:13px;border-radius:8px;background:var(--panel);color:var(--text);border:1px solid var(--line)}
+button.mini.danger{color:#ff8a80}
+#memNew{flex:1;min-width:0;background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+#memAddForm{flex-wrap:nowrap}

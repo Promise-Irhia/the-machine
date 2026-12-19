@@ -1,4 +1,4 @@
-# THE MACHINE  (v0.8: phone app)
+# THE MACHINE  (v0.9)
 
 A personal AI that runs from your laptop but thinks through the Anthropic API, so it needs almost no RAM.
 
@@ -11,6 +11,17 @@ A personal AI that runs from your laptop but thinks through the Anthropic API, s
   - `blackjack`: basic strategy, Hi-Lo counting, Monte Carlo simulator
   - `sports`: Poisson goal model, Elo, margin removal, edge, fractional Kelly
   - `aviator`: crash-game simulator, martingale tester, independence check
+
+## New in v0.9: streaming, limits, slips, Telegram
+
+- **Streaming replies** on the phone: the answer appears as it is written (OpenAI provider).
+- **Betting limits**: `/limits daily 20`, `/limits weekly 60`, `/limits bet 10`. A bet that would break a limit is not
+  logged, you get a warning near 80%, and a raised stake straight after losses is flagged. Lowering a limit is instant;
+  **raising or removing one takes 24 hours**. Only you can change limits; the AI can read them, never set them.
+- **Bet slip photo**: tap the 🎫 button on the phone, take a photo, check what was read, confirm, and it is logged.
+- **`/settle`**: checks your open bets against real results (web search) and asks before settling anything.
+- **Memory manager** on the phone: Settings, Memory. Add, edit or forget what it knows about you.
+- **Telegram**: talk to it from the Telegram app and get reminders there with the page closed. See PHONE-SETUP.md.
 
 ## New in v0.8: the phone app, and names by speech
 

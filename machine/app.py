@@ -31,6 +31,8 @@ Commands
   /pushmemory, /pullmemory  share memory with the phone app through the free cloud store
   /cost                  what this session, this month and all time have cost
   /bets                  your bet tracker: profit, ROI, open bets (tell me about bets in plain words to log them)
+  /limits [daily|weekly|bet <amount>|off]  your own betting limits (lowering is instant; raising waits 24 h)
+  /settle                check your open bets against real results (asks you before settling anything)
   /reminders             pending reminders and timers (just say: remind me at 5 pm to ...)
   /briefing              morning briefing: reminders, bets, weather, today's fixtures
   /screen [question]     I look at your screen (it is sent to the AI service)
@@ -76,6 +78,7 @@ class App:
         self.listener_factory, self.listener = listener_factory, None
         self.out, self.read = out, read
         self.speak_replies = False
+        self.on_text = None                  # set by the phone server to stream the answer as it is written
         self.last_reply = ""                 # the latest answer, without the status lines (the phone app speaks it)
         self.wake_factory, self.wake = wake_factory, None
         self._speak_lock = threading.Lock()
@@ -344,6 +347,33 @@ class App:
         for b in self.memory.list_bets("open", 10):
             self.out(f"  open #{b['id']}  {b['match']} - {b['selection']} @ {b['odds']}  stake {b['stake']}")
 
+    def _limits_command(self, rest: str) -> None:
+        limits = self.tools.limits
+        parts = rest.split()
+        if not parts:
+            self.out("Your betting limits (amounts in your own currency):")
+            self.out(limits.summary())
+            self.out("Set one:  /limits daily 20   /limits weekly 60   /limits bet 10   (add 'off' instead of a number "
+                     "to remove it). Lowering applies now; raising or removing waits 24 hours.")
+            return
+        kind = parts[0].lower()
+        kind = {"day": "daily", "week": "weekly", "stake": "bet", "perbet": "bet"}.get(kind, kind)
+        if len(parts) < 2:
+            self.out("Usage: /limits daily 20   (or weekly, bet)")
+            return
+        try:
+            self.out(limits.set(kind, parts[1]))
+        except ValueError as exc:
+            self.out(str(exc))
+
+    def _settle_command(self) -> None:
+        if not self.memory.list_bets("open", 1):
+            self.out("You have no open bets.")
+            return
+        self.converse("Check my open bets against the real final results. Use bets_to_check, search the web for each "
+                      "match, tell me what you found with the source and propose won, lost or void. Do not settle "
+                      "anything until I confirm.")
+
     def _reminders_command(self, rest: str) -> None:
         if rest.startswith("cancel") and rest.split()[-1].isdigit():
             self.out("Cancelled." if self.memory.cancel_reminder(int(rest.split()[-1])) else "No such reminder.")
@@ -430,7 +460,7 @@ class App:
             if not r.forward:
                 return
         before = self.brain.persona
-        reply = self.brain.ask(text)
+        reply = self.brain.ask(text, on_text=self.on_text) if self.on_text else self.brain.ask(text)
         if self.brain.persona != before:
             self._announce_persona(self.brain.persona)
         self.out(f"\n{self.brain.persona}> {reply}")
@@ -668,6 +698,10 @@ class App:
             self._cost_command()
         elif cmd == "bets":
             self._bets_command()
+        elif cmd == "limits":
+            self._limits_command(rest)
+        elif cmd == "settle":
+            self._settle_command()
         elif cmd == "reminders":
             self._reminders_command(rest)
         elif cmd == "name":

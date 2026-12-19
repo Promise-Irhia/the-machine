@@ -144,18 +144,24 @@ class Brain:
         return self._system(self._facts_for(user_text))
 
     # ---- main loop ------------------------------------------------------------------
-    def ask(self, user_text: str) -> str:
+    def ask(self, user_text: str, on_text=None) -> str:
+        """Answer. If on_text is given and the model supports it, it is called with each piece of the answer
+        as it is written, and with None when a tool step starts (the partial text should be cleared)."""
+        streaming = on_text is not None and getattr(self.client, "streams", False)
         messages = self.history + [{"role": "user", "content": user_text}]
         facts = self._facts_for(user_text)
         text = "(stopped: too many tool steps)"
         for _ in range(MAX_TOOL_STEPS):
             # rebuilt every step so a persona switch made by a tool takes effect immediately
+            extra = {"on_text": on_text} if streaming else {}
             resp = self.client.messages.create(
                 model=self.model, max_tokens=self.config.max_tokens,
-                system=self._system(facts), tools=self.tools.schemas, messages=messages,
+                system=self._system(facts), tools=self.tools.schemas, messages=messages, **extra,
             )
             self._track(resp)
             if resp.stop_reason == "tool_use":
+                if streaming:
+                    on_text(None)
                 messages.append({"role": "assistant", "content": resp.content})
                 results = []
                 for block in resp.content:
