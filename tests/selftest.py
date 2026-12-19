@@ -1952,9 +1952,9 @@ check("bad memory requests are refused", wj("POST", "/api/memory", {"action": "a
       and wj("POST", "/api/memory", {"action": "delete", "id": True}, cookie=cookie_w)[0] == 400
       and wj("POST", "/api/memory", {"action": "nope"}, cookie=cookie_w)[0] == 400)
 check("/limits and /settle work from the phone", all(c in W.WEB_COMMANDS for c in ("limits", "settle")))
-check("the page has the new buttons", all(x in (W.STATIC / "index.html").read_text() for x in ("id=\"memory\"", "id=\"slip\"", "id=\"memBtn\"")))
+check("the page has the new buttons", all(x in (W.STATIC / "index.html").read_text(encoding="utf-8") for x in ("id=\"memory\"", "id=\"slip\"", "id=\"memBtn\"")))
 check("the page script has no inline handlers and still parses as a stream reader",
-      "getReader" in (W.STATIC / "app.js").read_text())
+      "getReader" in (W.STATIC / "app.js").read_text(encoding="utf-8"))
 
 web_w.set_timezone("Africa/Lagos")
 check("the time zone is remembered for when no page is open", mem_w.kv_get("tz") == "Africa/Lagos"
@@ -2116,8 +2116,8 @@ try:
 except TG.TelegramError as exc:
     err_text = str(exc)
 check("errors never contain the token", err_text and TOKEN not in err_text)
-check("Render passes the Telegram settings through", "TELEGRAM_BOT_TOKEN" in Path("render.yaml").read_text()
-      and "TELEGRAM_CHAT_ID" in Path("render.yaml").read_text())
+check("Render passes the Telegram settings through", "TELEGRAM_BOT_TOKEN" in (Path(__file__).resolve().parent.parent / "render.yaml").read_text(encoding="utf-8")
+      and "TELEGRAM_CHAT_ID" in (Path(__file__).resolve().parent.parent / "render.yaml").read_text(encoding="utf-8"))
 
 
 for name, mod in prev_modules.items():
