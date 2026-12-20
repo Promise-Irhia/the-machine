@@ -2286,6 +2286,67 @@ check("the tool is offered to the AI and the personas know about it",
       any(t["name"] == "set_briefing" for t in tb_s.schemas) and "set_briefing" in __import__("machine.personas", fromlist=["x"]).TOOLS_NOTE)
 check("limits still cannot be set by the AI", not any("limit" in t["name"] and t["name"] != "bet_limits" for t in tb_s.schemas))
 
+
+print("v0.9.4: calendar")
+import os as _os4
+from urllib.parse import urlparse as _up4, parse_qs as _pq4
+_old_tz = _os4.environ.get("TZ")
+_os4.environ["TZ"] = "Africa/Lagos"
+_t9.tzset()
+tb_c = ToolBox(Memory(Path(tempfile.mkdtemp()) / "c.db"), Path(tempfile.mkdtemp()) / "ws")
+tb_c.clock = lambda: _t9.mktime((2026, 12, 19, 12, 0, 0, 0, 0, -1))
+r_c = json.loads(tb_c.run("add_to_calendar", {"title": "Dentist", "start": "2026-12-22 15:00", "duration_minutes": 45,
+                                               "location": "Lekki, Lagos", "notes": "Bring card; ask about X-ray"}))
+ics = (tb_c.workspace / r_c["saved"]).read_bytes().decode()
+check("an event file is made", r_c["saved"].startswith("event-Dentist-20261222") and r_c["saved"].endswith(".ics")
+      and ics.startswith("BEGIN:VCALENDAR\r\n") and ics.endswith("END:VCALENDAR\r\n"))
+check("local time becomes UTC (15:00 in Lagos is 14:00Z) with the right length",
+      "DTSTART:20261222T140000Z" in ics and "DTEND:20261222T144500Z" in ics)
+check("commas and semicolons are escaped", "LOCATION:Lekki\\, Lagos" in ics and "Bring card\\; ask about X-ray" in ics)
+check("it has a 30 minute alarm by default", "TRIGGER:-PT30M" in ics and "BEGIN:VALARM" in ics)
+q_c = _pq4(_up4(r_c["google_calendar_link"]).query)
+check("the Google Calendar link carries the same event",
+      r_c["google_calendar_link"].startswith("https://calendar.google.com/calendar/render?action=TEMPLATE")
+      and q_c["text"] == ["Dentist"] and q_c["dates"] == ["20261222T140000Z/20261222T144500Z"]
+      and q_c["location"] == ["Lekki, Lagos"] and "Tuesday 22 December 2026, 15:00" in r_c["when"])
+r_x = json.loads(tb_c.run("add_to_calendar", {"title": "Evil\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nSUMMARY:pwned",
+                                               "start": "2026-12-23 09:00", "notes": "line1\nline2"}))
+ics_x = (tb_c.workspace / r_x["saved"]).read_bytes().decode()
+check("text can not inject calendar fields", ics_x.split("\r\n").count("BEGIN:VEVENT") == 1 and ics_x.split("\r\n").count("END:VEVENT") == 1
+      and "SUMMARY:Evil END:VEVENT" in ics_x and "line1\\nline2" in ics_x)
+check("no file name tricks", "/" not in r_x["saved"] and ".." not in r_x["saved"] and " " not in r_x["saved"])
+r_d = json.loads(tb_c.run("add_to_calendar", {"title": "Mum's birthday", "start": "2026-12-25", "repeat": "yearly", "repeat_count": 5}))
+ics_d = (tb_c.workspace / r_d["saved"]).read_text(encoding="utf-8")
+check("a date alone is an all-day event; repeats are supported",
+      "DTSTART;VALUE=DATE:20261225" in ics_d and "DTEND;VALUE=DATE:20261226" in ics_d
+      and "RRULE:FREQ=YEARLY;COUNT=5" in ics_d and "all day" in r_d["when"] and "recur=" in r_d["google_calendar_link"])
+r_2 = json.loads(tb_c.run("add_to_calendar", {"title": "Dentist", "start": "2026-12-22 15:00", "alarm_minutes": 0}))
+check("the same event twice gets a new file and no alarm when none is wanted",
+      r_2["saved"] != r_c["saved"] and "VALARM" not in (tb_c.workspace / r_2["saved"]).read_text(encoding="utf-8"))
+long_ics = (tb_c.workspace / json.loads(tb_c.run("add_to_calendar", {"title": "Long", "start": "2026-12-24 10:00",
+                                                                     "notes": "é" * 300}))["saved"]).read_bytes().decode()
+check("long lines are folded to 75 bytes without breaking characters",
+      all(len(l.encode()) <= 75 for l in long_ics.split("\r\n")) and "é" * 300 in long_ics.replace("\r\n ", ""))
+check("an event in the past is flagged", "past" in json.loads(tb_c.run("add_to_calendar", {"title": "Old", "start": "2026-01-02 10:00"})).get("warning", ""))
+for bad in ({"title": "", "start": "2026-12-25 10:00"}, {"title": "x", "start": "tomorrow"},
+            {"title": "x", "start": "2026-12-25 10:00", "repeat": "hourly"}):
+    try:
+        tb_c.run("add_to_calendar", bad)
+        failed = False
+    except Exception:
+        failed = True
+    check(f"bad input is refused: {bad}", failed or "error" in tb_c.run("add_to_calendar", bad).lower())
+check("the AI is told about calendars",
+      any(t["name"] == "add_to_calendar" for t in tb_c.schemas)
+      and "add_to_calendar" in __import__("machine.personas", fromlist=["x"]).TOOLS_NOTE)
+check("the page shows calendar links as a friendly button text",
+      "Add to Google Calendar" in (W.STATIC / "app.js").read_text(encoding="utf-8"))
+if _old_tz is None:
+    _os4.environ.pop("TZ", None)
+else:
+    _os4.environ["TZ"] = _old_tz
+_t9.tzset()
+
 for name, mod in prev_modules.items():
     sys.modules.pop(name, None) if mod is None else sys.modules.__setitem__(name, mod)
 

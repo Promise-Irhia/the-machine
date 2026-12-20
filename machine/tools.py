@@ -7,7 +7,8 @@ import math
 import operator
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 from pathlib import Path
 
 from . import actions
@@ -107,7 +108,7 @@ class ToolBox:
             "bet_log": self.bet_log, "bet_settle": self.bet_settle, "bet_list": self.bet_list,
             "bet_report": self.bet_report, "bet_delete": self.bet_delete,
             "bet_limits": self.bet_limits, "read_bet_slip": self.read_bet_slip, "bets_to_check": self.bets_to_check,
-            "set_briefing": self.set_briefing, "set_reminder": self.set_reminder, "list_reminders": self.list_reminders,
+            "add_to_calendar": self.add_to_calendar, "set_briefing": self.set_briefing, "set_reminder": self.set_reminder, "list_reminders": self.list_reminders,
             "cancel_reminder": self.cancel_reminder, "briefing_data": self.briefing_data,
             "look_at_screen": self.look_at_screen, "open_target": self.open_target,
         }
@@ -355,6 +356,98 @@ class ToolBox:
     def bet_delete(self, id: int) -> dict:
         return {"deleted": self.memory.delete_bet(id)}
 
+    # ---- calendar ------------------------------------------------------------------------------------
+    @staticmethod
+    def _ics_text(value: str, limit: int) -> str:
+        value = "".join(c if c in "\n" or c >= " " else " " for c in str(value or ""))[:limit]
+        return (value.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+                .replace("\r\n", "\n").replace("\n", "\\n"))
+
+    @staticmethod
+    def _ics_fold(line: str) -> list[str]:
+        """Lines in a calendar file are at most 75 bytes; longer ones continue on the next line after a space."""
+        raw, out = line.encode("utf-8"), []
+        while len(raw) > 75:
+            cut = 75 if not out else 74
+            while cut > 0 and (raw[cut] & 0xC0) == 0x80:     # never split inside a character
+                cut -= 1
+            out.append(raw[:cut].decode("utf-8"))
+            raw = raw[cut:]
+        out.append(raw.decode("utf-8"))
+        return [out[0]] + [" " + x for x in out[1:]]
+
+    def add_to_calendar(self, title: str, start: str, duration_minutes: int = 60, location: str = "",
+                        notes: str = "", all_day: bool = False, alarm_minutes: int = 30, repeat: str = "",
+                        repeat_count: int = 0) -> dict:
+        """Make a calendar file (.ics: opens in Google, Samsung, Apple or Outlook calendar) and a one-tap
+        Google Calendar link. Times are the user's local time."""
+        title = " ".join(str(title or "").split())[:120]
+        if not title:
+            raise ValueError("an event needs a title")
+        start = str(start or "").strip().replace("T", " ")
+        when = None
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                when = datetime.strptime(start, fmt)
+                break
+            except ValueError:
+                continue
+        if when is None:
+            raise ValueError("start must look like 2026-12-25 15:00 (or 2026-12-25 for an all-day event)")
+        all_day = bool(all_day) or len(start) == 10
+        minutes = max(5, min(int(duration_minutes or 60), 60 * 24 * 7))
+        repeat = (repeat or "").strip().lower()
+        if repeat and repeat not in ("daily", "weekly", "monthly", "yearly"):
+            raise ValueError("repeat can be daily, weekly, monthly or yearly")
+        count = max(0, min(int(repeat_count or 0), 365)) if repeat else 0
+        alarm = max(0, min(int(alarm_minutes or 0), 60 * 24 * 14))
+        now = self.clock()
+        stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        rrule = f"RRULE:FREQ={repeat.upper()}" + (f";COUNT={count}" if count else "") if repeat else ""
+        lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//THE MACHINE//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
+                 "BEGIN:VEVENT", f"UID:{int(now * 1000)}-{abs(hash(title)) % 10**8}@the-machine", f"DTSTAMP:{stamp}"]
+        if all_day:
+            day = when.replace(hour=0, minute=0)
+            end_day = day + timedelta(days=max(1, minutes // (60 * 24)))
+            lines += [f"DTSTART;VALUE=DATE:{day:%Y%m%d}", f"DTEND;VALUE=DATE:{end_day:%Y%m%d}"]
+            g_dates = f"{day:%Y%m%d}/{end_day:%Y%m%d}"
+            human = day.strftime("%A %d %B %Y") + " (all day)"
+        else:
+            begin = datetime.fromtimestamp(when.timestamp(), timezone.utc)      # local time -> UTC
+            end = begin + timedelta(minutes=minutes)
+            lines += [f"DTSTART:{begin:%Y%m%dT%H%M%SZ}", f"DTEND:{end:%Y%m%dT%H%M%SZ}"]
+            g_dates = f"{begin:%Y%m%dT%H%M%SZ}/{end:%Y%m%dT%H%M%SZ}"
+            human = when.strftime("%A %d %B %Y, %H:%M") + f" for {minutes} min"
+        lines.append("SUMMARY:" + self._ics_text(title, 120))
+        if location:
+            lines.append("LOCATION:" + self._ics_text(location, 200))
+        if notes:
+            lines.append("DESCRIPTION:" + self._ics_text(notes, 1000))
+        if rrule:
+            lines.append(rrule)
+        if alarm:
+            lines += ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:" + self._ics_text(title, 120),
+                      f"TRIGGER:-PT{alarm}M", "END:VALARM"]
+        lines += ["END:VEVENT", "END:VCALENDAR"]
+        body = "\r\n".join(x for line in lines for x in self._ics_fold(line)) + "\r\n"
+        from . import files
+        stem, n = f"event-{files.safe_name(title, 'event')[:40]}-{when:%Y%m%d}", 1
+        out = self._safe_path(f"{stem}.ics")
+        while out.exists():
+            n += 1
+            out = self._safe_path(f"{stem}-{n}.ics")
+        out.write_text(body, encoding="utf-8", newline="")
+        link = ("https://calendar.google.com/calendar/render?action=TEMPLATE&text=" + quote(title[:120], safe="")
+                + "&dates=" + g_dates + ("&details=" + quote(str(notes)[:800], safe="") if notes else "")
+                + ("&location=" + quote(str(location)[:200], safe="") if location else "")
+                + ("&recur=" + quote(rrule, safe="") if rrule else ""))
+        result = {"saved": out.name, "when": human, "google_calendar_link": link,
+                  "note": "Tell the user the exact date and time. Give the Google Calendar link as the one-tap way "
+                          "to add it, and say the .ics file also opens in any calendar app."}
+        if when < datetime.fromtimestamp(now) - timedelta(days=1):
+            result["warning"] = "That date is in the past. Check it with the user."
+        return result
+
     # ---- daily briefing time -------------------------------------------------------------------
     def set_briefing(self, time_of_day: str = "", off: bool = False) -> dict:
         """Set (or stop) the daily briefing the phone app sends as a notification."""
@@ -546,6 +639,15 @@ class ToolBox:
                   "minutes (from now) or at (24h time such as 17:30, or 2026-12-25 09:00 local time). Use the "
                   "now tool first if you need to work out the time.",
                   {"text": {"type": "string"}, "minutes": num, "at": {"type": "string"}}, ["text"]),
+            _tool("add_to_calendar", "Add an event to the user's calendar: makes a calendar file (.ics) and a "
+                  "one-tap Google Calendar link. start is LOCAL time like 2026-12-25 15:00 (use the now tool to work "
+                  "out 'tomorrow' or 'next Friday'), or a date alone for an all-day event. Optional: duration_minutes, "
+                  "location, notes, alarm_minutes (default 30 before), repeat (daily/weekly/monthly/yearly) with "
+                  "repeat_count.",
+                  {"title": {"type": "string"}, "start": {"type": "string"}, "duration_minutes": {"type": "integer"},
+                   "location": {"type": "string"}, "notes": {"type": "string"}, "all_day": {"type": "boolean"},
+                   "alarm_minutes": {"type": "integer"}, "repeat": {"type": "string"},
+                   "repeat_count": {"type": "integer"}}, ["title", "start"]),
             _tool("set_briefing", "Set or stop the daily morning briefing that the phone app sends as a "
                   "notification. time_of_day like 07:30 or 7:30 pm; off=true to stop. With neither, it reports the "
                   "current setting.", {"time_of_day": {"type": "string"}, "off": {"type": "boolean"}}),

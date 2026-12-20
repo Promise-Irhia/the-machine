@@ -1,4 +1,4 @@
-# THE MACHINE  (v0.9.3)
+# THE MACHINE  (v0.9.4)
 
 A personal AI that runs from your laptop but thinks through the Anthropic API, so it needs almost no RAM.
 
@@ -23,6 +23,8 @@ A personal AI that runs from your laptop but thinks through the Anthropic API, s
 - **Memory manager** on the phone: Settings, Memory. Add, edit or forget what it knows about you.
 - **Phone notifications (web push)**: reminders and your morning briefing arrive as real notifications with the app
   closed. Settings, Notifications, Turn on. `/briefing at 07:30` (or just say "send me my briefing every morning at 7:30") sets the daily briefing; `/briefing off` stops it.
+- **Calendar**: "add dentist next Tuesday at 3 pm to my calendar". You get a one-tap *Add to Google Calendar* link and a
+  `.ics` file that opens in any calendar app. It can repeat events and sets an alarm (30 minutes before by default).
 - **Telegram** (optional, off unless you set a token): chat from the Telegram app. See PHONE-SETUP.md.
 
 ## New in v0.8: the phone app, and names by speech

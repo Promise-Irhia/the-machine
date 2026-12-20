@@ -24,7 +24,8 @@ function linkify(parent, text) {
   text.split(URL_RE).forEach((part, i) => {
     if (i % 2 === 1) {
       const a = document.createElement("a");
-      a.href = part; a.textContent = part; a.target = "_blank"; a.rel = "noopener noreferrer";
+      a.href = part;
+      a.textContent = part.startsWith("https://calendar.google.com/calendar/render?") ? "Add to Google Calendar" : part; a.target = "_blank"; a.rel = "noopener noreferrer";
       parent.appendChild(a);
     } else if (part) {
       parent.appendChild(document.createTextNode(part));
