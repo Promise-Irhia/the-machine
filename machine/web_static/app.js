@@ -34,7 +34,7 @@ function linkify(parent, text) {
 }
 
 // Buttons the AI prepared (email, call, text, post ...). Only these kinds of address are ever turned into a link.
-const ACTION_OK = /^(https:\/\/(mail\.google\.com\/mail\/|wa\.me\/|x\.com\/intent\/post)|mailto:|tel:|sms:)/;
+const ACTION_OK = /^(https:\/\/(wa\.me\/|x\.com\/intent\/post)|mailto:|tel:|sms:)/;
 function addActions(parent, actions) {
   const box = document.createElement("div");
   box.className = "actions";

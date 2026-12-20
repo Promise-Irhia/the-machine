@@ -380,10 +380,7 @@ class ToolBox:
             if to and not self._EMAIL_RE.fullmatch(to):
                 raise ValueError("that does not look like an email address; ask the user for it")
             q = "subject=" + quote(subject, safe="") + "&body=" + quote(body, safe="")
-            gm = ("https://mail.google.com/mail/?view=cm&fs=1&to=" + quote(to, safe="@") + "&su=" + quote(subject, safe="")
-                  + "&body=" + quote(body, safe=""))
-            buttons = [{"label": "Open in Gmail", "url": gm},
-                       {"label": "Open in email app", "url": f"mailto:{quote(to, safe='@')}?{q}"}]
+            buttons = [{"label": "Open in email app", "url": f"mailto:{quote(to, safe='@')}?{q}"}]
         elif kind in ("call", "sms", "whatsapp"):
             number = re.sub(r"[ ()\-.]", "", to)
             if not re.fullmatch(r"\+?\d{6,15}", number):

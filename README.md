@@ -1,4 +1,4 @@
-# THE MACHINE  (v0.9.5)
+# THE MACHINE  (v0.9.6)
 
 A personal AI that runs from your laptop but thinks through the Anthropic API, so it needs almost no RAM.
 
@@ -26,7 +26,7 @@ A personal AI that runs from your laptop but thinks through the Anthropic API, s
 - **Calendar**: "add dentist next Tuesday at 3 pm to my calendar". You get a one-tap *Add to Google Calendar* link and a
   `.ics` file that opens in any calendar app. It can repeat events and sets an alarm (30 minutes before by default).
 - **Email, calls, texts, WhatsApp and posts**: "email Sam that I'll be late". The AI writes it and gives you buttons
-  (Open in Gmail, Call, Text, Post on X, Copy the text). **It can only prepare: you tap and send yourself.** It never
+  (Open in email app, Call, Text, Post on X, Copy the text). **It can only prepare: you tap and send yourself.** It never
   guesses an address or number.
 - **Telegram** (optional, off unless you set a token): chat from the Telegram app. See PHONE-SETUP.md.
 

@@ -2353,19 +2353,16 @@ from urllib.parse import unquote as _unq5
 tb_m = ToolBox(Memory(Path(tempfile.mkdtemp()) / "m5.db"), Path(tempfile.mkdtemp()) / "ws")
 r_m = json.loads(tb_m.run("compose_message", {"kind": "email", "to": "sam@example.com", "subject": "Running late",
                                                "body": "Hi Sam,\nI'll be 20 minutes late & sorry!"}))
-gm, mt = tb_m.actions[0]["url"], tb_m.actions[1]["url"]
-q_g = _pq4(_up4(gm).query)
-check("an email becomes a Gmail button and a mail-app button, with nothing sent",
-      r_m["buttons"] == ["Open in Gmail", "Open in email app"] and "NOTHING has been sent" in r_m["note"]
-      and gm.startswith("https://mail.google.com/mail/?view=cm") and q_g["to"] == ["sam@example.com"]
-      and q_g["su"] == ["Running late"] and q_g["body"] == ["Hi Sam,\nI'll be 20 minutes late & sorry!"]
+mt = tb_m.actions[0]["url"]
+check("an email becomes one email-app button, with nothing sent",
+      r_m["buttons"] == ["Open in email app"] and len(tb_m.actions) == 1 and "NOTHING has been sent" in r_m["note"]
       and mt.startswith("mailto:sam@example.com?subject=Running%20late&body=")
       and _unq5(mt.split("body=")[1]) == "Hi Sam,\nI'll be 20 minutes late & sorry!")
 check("header injection through the subject is flattened",
       "\n" not in _unq5(json.dumps(tb_m.run("compose_message", {"kind": "email", "to": "a@b.co",
                                                                  "subject": "Hi\r\nBcc: x@evil.com", "body": "x"}))).split("su=")[-1][:60]
-      and "%0D" not in tb_m.actions[-2]["url"].split("su=")[1].split("&")[0]
-      and "%0A" not in tb_m.actions[-2]["url"].split("su=")[1].split("&")[0])
+      and "%0D" not in tb_m.actions[-1]["url"].split("subject=")[1].split("&")[0]
+      and "%0A" not in tb_m.actions[-1]["url"].split("subject=")[1].split("&")[0])
 tb_m.actions.clear()
 bad_cases = [{"kind": "email", "to": "not-an-email", "body": "x"}, {"kind": "email", "to": "a@b.co,c@d.co", "body": "x"},
              {"kind": "email", "to": "a@b.co", "body": ""}, {"kind": "call", "to": "abc"}, {"kind": "call", "to": ""},
@@ -2423,8 +2420,8 @@ fake_m.replies = [NS(stop_reason="tool_use", content=[NS(type="tool_use", id="c2
                   text("Prepared.")]
 sent.clear()
 bot5.handle_update(upd(1, 4242, "email a@b.co hi"), web_m)
-check("Telegram gets the https links as text",
-      any("Open in Gmail: https://mail.google.com/mail/" in m[1]["text"] for m in msgs_sent()))
+check("Telegram gets no mailto link as text and no Gmail button",
+      any("Open in email app" not in m[1]["text"] or "mailto" not in m[1]["text"] for m in msgs_sent()) and not any("Gmail" in m[1]["text"] for m in msgs_sent()))
 
 for name, mod in prev_modules.items():
     sys.modules.pop(name, None) if mod is None else sys.modules.__setitem__(name, mod)
