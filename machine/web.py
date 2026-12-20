@@ -225,6 +225,7 @@ class WebApp:
             app = self.app
             app.out = app.tools.notify = lines.append
             app.last_reply = ""
+            app.tools.actions = []
             app.on_text = on_text
             try:
                 if text.startswith("/"):
@@ -242,6 +243,7 @@ class WebApp:
             if self.syncer is not None:
                 self.syncer.touch()
         new_files = [f for f in self.list_files() if f["name"] not in before]
+        actions, self.app.tools.actions = list(self.app.tools.actions), []
         brain = self.app.brain
         return {
             "text": "\n".join(lines).strip(),
@@ -249,6 +251,7 @@ class WebApp:
             "persona": brain.persona if brain else "jarvis",
             "title": PERSONAS[brain.persona]["title"] if brain else "",
             "files": new_files,
+            "actions": actions,
         }
 
     # ---- reminders -----------------------------------------------------------------------------

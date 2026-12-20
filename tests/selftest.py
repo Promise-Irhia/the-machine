@@ -2347,6 +2347,85 @@ else:
     _os4.environ["TZ"] = _old_tz
 _t9.tzset()
 
+
+print("v0.9.5: email, calls, texts and posts (prepared, never sent)")
+from urllib.parse import unquote as _unq5
+tb_m = ToolBox(Memory(Path(tempfile.mkdtemp()) / "m5.db"), Path(tempfile.mkdtemp()) / "ws")
+r_m = json.loads(tb_m.run("compose_message", {"kind": "email", "to": "sam@example.com", "subject": "Running late",
+                                               "body": "Hi Sam,\nI'll be 20 minutes late & sorry!"}))
+gm, mt = tb_m.actions[0]["url"], tb_m.actions[1]["url"]
+q_g = _pq4(_up4(gm).query)
+check("an email becomes a Gmail button and a mail-app button, with nothing sent",
+      r_m["buttons"] == ["Open in Gmail", "Open in email app"] and "NOTHING has been sent" in r_m["note"]
+      and gm.startswith("https://mail.google.com/mail/?view=cm") and q_g["to"] == ["sam@example.com"]
+      and q_g["su"] == ["Running late"] and q_g["body"] == ["Hi Sam,\nI'll be 20 minutes late & sorry!"]
+      and mt.startswith("mailto:sam@example.com?subject=Running%20late&body=")
+      and _unq5(mt.split("body=")[1]) == "Hi Sam,\nI'll be 20 minutes late & sorry!")
+check("header injection through the subject is flattened",
+      "\n" not in _unq5(json.dumps(tb_m.run("compose_message", {"kind": "email", "to": "a@b.co",
+                                                                 "subject": "Hi\r\nBcc: x@evil.com", "body": "x"}))).split("su=")[-1][:60]
+      and "%0D" not in tb_m.actions[-2]["url"].split("su=")[1].split("&")[0]
+      and "%0A" not in tb_m.actions[-2]["url"].split("su=")[1].split("&")[0])
+tb_m.actions.clear()
+bad_cases = [{"kind": "email", "to": "not-an-email", "body": "x"}, {"kind": "email", "to": "a@b.co,c@d.co", "body": "x"},
+             {"kind": "email", "to": "a@b.co", "body": ""}, {"kind": "call", "to": "abc"}, {"kind": "call", "to": ""},
+             {"kind": "call", "to": "123"}, {"kind": "whatsapp", "to": "08012345678", "body": "hi"},
+             {"kind": "sms", "to": "+2348012345678", "body": ""}, {"kind": "post", "body": ""},
+             {"kind": "launch", "body": "x"}, {"kind": "call", "to": "+234801234567890123"}]
+refused = 0
+for bad in bad_cases:
+    if "error" in json.loads(tb_m.run("compose_message", bad)):
+        refused += 1
+check("bad addresses, numbers and kinds are refused", refused == len(bad_cases) and tb_m.actions == [])
+tb_m.run("compose_message", {"kind": "call", "to": "+234 801 234 5678"})
+tb_m.run("compose_message", {"kind": "sms", "to": "0801-234-5678", "body": "On my way"})
+tb_m.run("compose_message", {"kind": "whatsapp", "to": "+234 801 234 5678", "body": "Hello there"})
+check("call, text and WhatsApp links are built from a cleaned number",
+      [a["url"] for a in tb_m.actions] == ["tel:+2348012345678", "sms:08012345678?body=On%20my%20way",
+                                           "https://wa.me/2348012345678?text=Hello%20there"])
+tb_m.actions.clear()
+r_p = json.loads(tb_m.run("compose_message", {"kind": "post", "platform": "x", "body": "Shipping v0.9.5 today " + "x" * 280}))
+check("a post gets an X button, a copy button, and a length warning",
+      tb_m.actions[0]["url"].startswith("https://x.com/intent/post?text=") and tb_m.actions[1].get("copy", "").startswith("Shipping")
+      and "280" in r_p["warnings"][0])
+tb_m.actions.clear()
+tb_m.run("compose_message", {"kind": "post", "platform": "facebook", "body": "Hello friends"})
+check("other platforms get copyable text only", tb_m.actions == [{"label": "Copy the text", "copy": "Hello friends"}])
+check("there is no tool that sends, dials or posts",
+      not any(w in n for n in tb_m._fns for w in ("send", "dial", "publish", "tweet")))
+check("the AI is told it can only prepare",
+      any(t["name"] == "compose_message" for t in tb_m.schemas) and "tap" in
+      next(t for t in tb_m.schemas if t["name"] == "compose_message")["description"]
+      and "never guess" in __import__("machine.personas", fromlist=["x"]).TOOLS_NOTE.lower())
+
+fake_m = StreamingFake([NS(stop_reason="tool_use", content=[NS(type="tool_use", id="c1", name="compose_message",
+                                                                input={"kind": "call", "to": "+2348012345678"})]),
+                        text("I have prepared the call to +2348012345678. Tap the button to dial.")])
+mem_m = Memory(Path(tempfile.mkdtemp()) / "m6.db")
+tb_m2 = ToolBox(mem_m, Path(tempfile.mkdtemp()) / "ws")
+app_m = App(cfg, mem_m, tb_m2, Brain(cfg, mem_m, tb_m2, client=fake_m), None, None, out=lambda *_: None, read=lambda p: "")
+web_m = W.WebApp(app_m, "correct-horse-battery", None, secure_cookie=False)
+res_m = web_m.chat("call Sam on +2348012345678")
+check("the buttons reach the phone page with the reply, once",
+      res_m["actions"] == [{"label": "Call +2348012345678", "url": "tel:+2348012345678"}]
+      and web_m.chat("/help")["actions"] == [])
+js5 = (W.STATIC / "app.js").read_text(encoding="utf-8")
+ok_line = next(l for l in js5.splitlines() if l.startswith("const ACTION_OK"))
+check("the page only turns known kinds of address into buttons",
+      "mailto:|tel:|sms:" in ok_line and "wa\\.me" in ok_line and "javascript" not in ok_line.lower() and "data:" not in ok_line)
+sent_tg = []
+fake_tg = FakeTG()
+bot5 = TG.TelegramBot(TOKEN, "4242", ps, hs, http=fake_tg)
+web_m.bot = bot5
+mem_m.add_fact("x", "y")
+fake_m.replies = [NS(stop_reason="tool_use", content=[NS(type="tool_use", id="c2", name="compose_message",
+                                                          input={"kind": "email", "to": "a@b.co", "body": "Hi"})]),
+                  text("Prepared.")]
+sent.clear()
+bot5.handle_update(upd(1, 4242, "email a@b.co hi"), web_m)
+check("Telegram gets the https links as text",
+      any("Open in Gmail: https://mail.google.com/mail/" in m[1]["text"] for m in msgs_sent()))
+
 for name, mod in prev_modules.items():
     sys.modules.pop(name, None) if mod is None else sys.modules.__setitem__(name, mod)
 

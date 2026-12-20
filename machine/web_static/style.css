@@ -68,3 +68,6 @@ button.mini{padding:5px 10px;font-size:13px;border-radius:8px;background:var(--p
 button.mini.danger{color:#ff8a80}
 #memNew{flex:1;min-width:0;background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
 #memAddForm{flex-wrap:nowrap}
+
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.act{display:inline-block;padding:9px 14px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--text);font-size:15px;text-decoration:none}

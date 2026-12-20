@@ -213,6 +213,9 @@ class TelegramBot:
         notes = [l for l in result["text"].splitlines() if l.strip().startswith("[") and l.strip().endswith("]")]
         if result["reply"] and notes:
             body += "\n\n" + "\n".join(notes)
+        links = [f"{a['label']}: {a['url']}" for a in result.get("actions", []) if a.get("url", "").startswith("https://")]
+        if links:
+            body += "\n\n" + "\n".join(links)
         self.send_text(chat_id, body)
         for f in result["files"][:5]:
             self.send_file(chat_id, web.workspace / f["name"])

@@ -33,6 +33,30 @@ function linkify(parent, text) {
   });
 }
 
+// Buttons the AI prepared (email, call, text, post ...). Only these kinds of address are ever turned into a link.
+const ACTION_OK = /^(https:\/\/(mail\.google\.com\/mail\/|wa\.me\/|x\.com\/intent\/post)|mailto:|tel:|sms:)/;
+function addActions(parent, actions) {
+  const box = document.createElement("div");
+  box.className = "actions";
+  actions.forEach((act) => {
+    if (typeof act.copy === "string") {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "act"; b.textContent = "📋 " + act.label;
+      b.addEventListener("click", async () => {
+        try { await navigator.clipboard.writeText(act.copy); b.textContent = "✓ Copied"; }
+        catch (e) { b.textContent = "Press and hold the text to copy"; }
+      });
+      box.appendChild(b);
+    } else if (typeof act.url === "string" && ACTION_OK.test(act.url)) {
+      const a = document.createElement("a");
+      a.className = "act"; a.href = act.url; a.textContent = "➜ " + act.label;
+      if (act.url.startsWith("https:")) { a.target = "_blank"; a.rel = "noopener noreferrer"; }
+      box.appendChild(a);
+    }
+  });
+  if (box.childNodes.length) parent.appendChild(box);
+}
+
 function addMsg(kind, text, opts = {}) {
   const log = $("#log");
   const div = document.createElement("div");
@@ -43,6 +67,7 @@ function addMsg(kind, text, opts = {}) {
     div.appendChild(tag);
   }
   linkify(div, text);
+  if (opts.actions && opts.actions.length) addActions(div, opts.actions);
   if (opts.files && opts.files.length) {
     const box = document.createElement("div");
     box.className = "files";
@@ -98,10 +123,10 @@ function showResult(wait, data) {
   const notes = (data.text || "").split("\n").filter((l) => /^\[.*\]$/.test(l.trim()));
   notes.forEach((n) => addMsg("sys", n.trim()));
   if (data.reply) {
-    addMsg("ai", data.reply, { tag: personaLabel(data.persona), files: data.files });
+    addMsg("ai", data.reply, { tag: personaLabel(data.persona), files: data.files, actions: data.actions });
     speak(data.reply, data.persona);
   } else if (data.text) {
-    addMsg("sys", data.text, { files: data.files });
+    addMsg("sys", data.text, { files: data.files, actions: data.actions });
   }
 }
 
